@@ -111,10 +111,13 @@ struct DisplaySettings {
     // True if this display is a virtual, sampling, or transient output that should skip blur swap
     // chain tracking.
     bool skipBlurTracking = false;
+    // Async Dolby transforms can change without a new producer buffer.
+    uint64_t dolbyVisionRenderGeneration = 0;
 };
 
 static inline bool operator==(const DisplaySettings& lhs, const DisplaySettings& rhs) {
-    return lhs.namePlusId == rhs.namePlusId && lhs.physicalDisplay == rhs.physicalDisplay &&
+    return lhs.dolbyVisionRenderGeneration == rhs.dolbyVisionRenderGeneration &&
+            lhs.namePlusId == rhs.namePlusId && lhs.physicalDisplay == rhs.physicalDisplay &&
             lhs.clip == rhs.clip && lhs.maxLuminance == rhs.maxLuminance &&
             lhs.currentLuminanceNits == rhs.currentLuminanceNits &&
             lhs.outputDataspace == rhs.outputDataspace &&

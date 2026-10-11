@@ -36,6 +36,7 @@
 #include <utils/Errors.h>
 #include "AutoBackendTexture.h"
 
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -170,6 +171,7 @@ protected:
         ftl_last = Succinct
     };
 
+    void setDolbyVulkan() { mDolbyVulkan = true; }
 #ifdef MTK_IN_DISPLAY_FINGERPRINT
     SkiaDitherEffect * mSkiaDitherEffect = nullptr;
 #endif
@@ -326,6 +328,8 @@ private:
         const SkRect& imageBounds;
         std::optional<skhdr::AdaptiveGlobalToneMap> agtm;
         ftl::Flags<ColorSpaceOptions> colorSpaceOptions;
+        ui::PixelFormat targetFormat = ui::PixelFormat::RGBA_8888;
+        std::function<sk_sp<SkShader>()> makeDolbyInput = {};
     };
     sk_sp<SkShader> createRuntimeEffectShader(const RuntimeEffectShaderParameters&);
 
@@ -353,6 +357,8 @@ private:
     LutShader mLutShader = LutShader(mRuntimeEffectManager);
     MouriMap mLocalTonemapper = MouriMap(mRuntimeEffectManager, mCapture);
     StretchShaderFactory mStretchShaderFactory = StretchShaderFactory(mRuntimeEffectManager);
+
+    bool mDolbyVulkan = false;
 
     sp<Fence> mLastDrawFence;
     std::unique_ptr<BlurFilter> mBlurFilter = nullptr;
