@@ -1704,7 +1704,7 @@ std::vector<LayerFE::LayerSettings> Output::generateClientCompositionRequests(
                     luts = layerFEState->luts;
                 } else if (layerState.generatedLuts) {
                     luts = layerState.generatedLuts;
-                } else {
+                } else if (!base::GetBoolProperty("ro.surface_flinger.bypass_composer_luts", false)) {
                     if (!layerFEState->agtm.has_value() && layer->getState().hwc) {
                         luts = layer->getState().hwc->luts;
                     }
