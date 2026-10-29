@@ -38,6 +38,7 @@ import android.gui.IActivePictureListener;
 import android.gui.IDisplayEventConnection;
 import android.gui.IDisplayEventListener;
 import android.gui.IFpsListener;
+import android.gui.IGameFrameListener;
 import android.gui.IHdrLayerInfoListener;
 import android.gui.IRegionSamplingListener;
 import android.gui.IScreenCaptureListener;
@@ -438,6 +439,7 @@ interface ISurfaceComposer {
      */
     void removeFpsListener(IFpsListener listener);
 
+
     /**
      * Registers a listener to receive tunnel mode enabled updates from SurfaceFlinger.
      *
@@ -750,4 +752,8 @@ interface ISurfaceComposer {
      * Requests focus transfer to another focus group in the given direction.
      */
     void traverseFocusGroup(FocusDirection direction);
+
+    /** Private: requires READ_FRAME_BUFFER and the system UID. */
+    void addGameFrameListener(int taskId, int uid, IGameFrameListener listener);
+    void removeGameFrameListener(IGameFrameListener listener);
 }
