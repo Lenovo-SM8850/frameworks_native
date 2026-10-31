@@ -2026,7 +2026,11 @@ GameFrameTracker::Report FrameTimeline::computeGameFrameStats(
     if (mGameVisibleLayers) {
         for (auto layer : layers) if (mGameVisibleLayers->count(layer)) visible.insert(layer);
     }
-    return mGameFrames.report(visible, now);
+    auto report = mGameFrames.report(visible, now);
+    if (mGameVisibleLayers) {
+        report.compositionVisibleLayers = *mGameVisibleLayers;
+    }
+    return report;
 }
 
 void FrameTimeline::recordGameFrames(const DisplayFrame& display) {

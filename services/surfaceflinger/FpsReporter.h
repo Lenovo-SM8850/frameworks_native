@@ -21,6 +21,7 @@
 #include <android/gui/IGameFrameListener.h>
 #include <binder/IBinder.h>
 
+#include <functional>
 #include <unordered_map>
 
 #include "Clock.h"
@@ -55,8 +56,11 @@ public:
     uint64_t addGameListener(const sp<gui::IGameFrameListener>& listener, int32_t taskId, int32_t uid);
     void removeGameListener(const sp<gui::IGameFrameListener>& listener);
     // Called by a 500 ms scheduler task, including when composition is idle.
+    // The snapshots give the frame rate votes of the task's layers; gameModeFrameRate returns the
+    // intervention frame rate of a uid, 0 when none.
     bool dispatchGameFrame(uint64_t generation, const frontend::LayerHierarchy&,
-                           const frontend::LayerSnapshotBuilder&) EXCLUDES(mMutex);
+                           const frontend::LayerSnapshotBuilder&,
+                           const std::function<float(uid_t)>& gameModeFrameRate) EXCLUDES(mMutex);
 
 private:
     scheduler::MainLayerSelector::Candidate selectMainLayer(
