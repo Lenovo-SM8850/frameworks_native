@@ -213,9 +213,11 @@ void FpsReporter::removeGameListener(const sp<gui::IGameFrameListener>& listener
 }
 
 bool FpsReporter::dispatchGameFrame(uint64_t generation, const frontend::LayerHierarchy& hierarchy,
-                                     const frontend::LayerSnapshotBuilder& snapshots) {
+                                     const frontend::LayerSnapshotBuilder& snapshots,
+                                     const std::function<float(uid_t)>& gameModeFrameRate) {
     sp<gui::IGameFrameListener> listener;
     scheduler::GameFrameTracker::Report report;
+    float requestedFps = -1, throttleFps = -1;
     {
         std::lock_guard lock(mMutex);
         if (!mGameListener || generation != mGameGeneration) return false;
@@ -234,6 +236,39 @@ bool FpsReporter::dispatchGameFrame(uint64_t generation, const frontend::LayerHi
             return false;
         });
         report = mFrameTimeline.computeGameFrameStats(layers, systemTime(SYSTEM_TIME_MONOTONIC));
+        // Use physical ancestry for task membership. Relative Z order and mirrors
+        // can visit the same layer through another task's subtree.
+        hierarchy.traverse([&](const frontend::LayerHierarchy& node,
+                               const frontend::LayerHierarchy::TraversalPath& path) {
+            if (path.isRelative() || path.isClone()) return false;
+            const auto& layer = *node.getLayer();
+            if (!report.compositionVisibleLayers.contains(static_cast<int32_t>(layer.id))) {
+                return true;
+            }
+            // The snapshot carries the effective vote, including one inherited from a container.
+            const auto* snapshot = snapshots.getSnapshot(static_cast<uint32_t>(layer.id));
+            if (!snapshot) return true;
+            const auto& vote = snapshot->frameRate.vote;
+            if (!vote.rate.isValid()) return true;
+            if (vote.type != scheduler::FrameRateCompatibility::Default &&
+                vote.type != scheduler::FrameRateCompatibility::Exact &&
+                vote.type != scheduler::FrameRateCompatibility::ExactOrMultiple &&
+                vote.type != scheduler::FrameRateCompatibility::Gte) return true;
+            for (const auto* ancestor = &node; ancestor && ancestor->getLayer();
+                 ancestor = ancestor->getParent()) {
+                const auto& metadata = ancestor->getLayer()->metadata;
+                if (!metadata.has(gui::METADATA_TASK_ID)) continue;
+                if (metadata.getInt32(gui::METADATA_TASK_ID, -1) == tracked.taskId) {
+                    requestedFps = std::max(requestedFps, vote.rate.getValue());
+                }
+                break;
+            }
+            return true;
+        });
+        if (gameModeFrameRate) {
+            const float limit = gameModeFrameRate(static_cast<uid_t>(tracked.uid));
+            if (limit > 0.f) throttleFps = limit;
+        }
         listener = tracked.listener;
         mGameLog.totalFrames += report.totalFrames;
         mGameLog.appJankFrames += report.appJankFrames;
@@ -257,6 +292,8 @@ bool FpsReporter::dispatchGameFrame(uint64_t generation, const frontend::LayerHi
     stats.layerChanged = report.layerChanged; stats.stalled = report.stalled;
     stats.appDeadlineMissed = report.appDeadlineMissed; stats.bufferStuffing = report.bufferStuffing;
     stats.predictionErrors = report.predictionErrors; stats.compositorJankFrames = report.compositorJankFrames;
+    stats.maxFrameTimeUs = report.maxFrameTimeUs;
+    stats.requestedFps = requestedFps; stats.throttleFps = throttleFps;
     listener->onFrameReported(stats);
     std::lock_guard lock(mMutex);
     return mGameListener && generation == mGameGeneration;
