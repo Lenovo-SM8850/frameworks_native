@@ -32,6 +32,8 @@
 #ifndef NO_BINDER
 #include <android/gui/DisplayStatInfo.h>
 #include <binder/IInterface.h>
+#include <cutils/properties.h>
+#include "QtiExtension/QtiSurfaceExtensionGPP.h"
 #include <gui/AidlUtil.h>
 #include <gui/ISurfaceComposer.h>
 #include <gui/LayerState.h>
@@ -229,6 +231,63 @@ void Surface::ProducerDeathListenerProxy::binderDied(const wp<IBinder>&) {
     }
 }
 
+// Some producer calls block or invoke callbacks that reenter Surface. Pin their
+// queue while mMutex is dropped and keep GPP from moving slots until they finish.
+class Surface::ProducerOperation {
+public:
+    explicit ProducerOperation(Surface& surface) : mSurface(surface) {}
+    ProducerOperation(const ProducerOperation&) = delete;
+    ProducerOperation& operator=(const ProducerOperation&) = delete;
+
+    status_t pinLocked(bool disconnect = false) {
+#ifndef NO_BINDER
+        if (auto* extension = mSurface.mQtiSurfaceGPPExtn.get()) {
+            if (extension->mDisconnecting) return NO_INIT;
+            mExtension = extension;
+            mExtension->mDisconnecting = disconnect;
+            mGeneration = mExtension->mConnectionGeneration;
+            ++mExtension->mSlotOperations;
+            mDisconnect = disconnect;
+        }
+#else
+        (void)disconnect;
+#endif
+        mProducer = mSurface.mGraphicBufferProducer;
+        return OK;
+    }
+
+    ~ProducerOperation() {
+#ifndef NO_BINDER
+        if (mExtension != nullptr) {
+            Mutex::Autolock lock(mSurface.mMutex);
+            --mExtension->mSlotOperations;
+            if (mDisconnect) mExtension->mDisconnecting = false;
+            mExtension->mSlotOperationsDone.broadcast();
+        }
+#endif
+    }
+
+    bool isCurrentLocked() const {
+#ifndef NO_BINDER
+        if (mExtension != nullptr && mGeneration != mExtension->mConnectionGeneration) {
+            return false;
+        }
+#endif
+        return mProducer == mSurface.mGraphicBufferProducer;
+    }
+
+    IGraphicBufferProducer* operator->() const { return mProducer.get(); }
+
+private:
+    Surface& mSurface;
+    sp<IGraphicBufferProducer> mProducer;
+#ifndef NO_BINDER
+    libguiextension::QtiSurfaceExtensionGPP* mExtension = nullptr;
+    uint64_t mGeneration = 0;
+    bool mDisconnect = false;
+#endif
+};
+
 Surface::Surface(const sp<IGraphicBufferProducer>& bufferProducer, bool controlledByApp,
                  const sp<IBinder>& surfaceControlHandle)
       : mGraphicBufferProducer(bufferProducer),
@@ -279,6 +338,7 @@ Surface::Surface(const sp<IGraphicBufferProducer>& bufferProducer, bool controll
     mUserHeight = 0;
     mTransformHint = 0;
     mConsumerRunningBehind = false;
+    mIsConnected = false;
     mConnectedToCpu = false;
     mProducerControlledByApp = controlledByApp;
     mSwapIntervalZero = false;
@@ -299,10 +359,15 @@ Surface::Surface(const sp<IGraphicBufferProducer>& bufferProducer, bool controll
     } else {
         ALOGE("Failed to get surface config from BQ. Error: %d", status);
     }
-
 #ifdef MTK_GED_KPI
     mGedPid = getpid();
     (void)getGedFd();
+#endif
+#ifndef NO_BINDER
+    if (property_get_bool("vendor.gpp.create_frc_extension", false)) {
+        mQtiSurfaceGPPExtn = std::make_unique<libguiextension::QtiSurfaceExtensionGPP>(
+                this, IGraphicBufferProducer::asBinder(bufferProducer), &mGraphicBufferProducer);
+    }
 #endif
 }
 
@@ -315,6 +380,7 @@ Surface::~Surface() {
         IInterface::asBinder(mGraphicBufferProducer)->unlinkToDeath(mSurfaceDeathListener);
         mSurfaceDeathListener = nullptr;
     }
+    mQtiSurfaceGPPExtn.reset();
 #endif // !defined(NO_BINDER)
 }
 
@@ -360,10 +426,10 @@ bool Surface::areSurfacesEquivalent(const sp<Surface>& a, const sp<Surface>& b) 
     }
 
 #ifndef NO_BINDER
-    return IInterface::asBinder(a->mGraphicBufferProducer) ==
-            IInterface::asBinder(b->mGraphicBufferProducer);
+    return IInterface::asBinder(a->getIGraphicBufferProducer()) ==
+            IInterface::asBinder(b->getIGraphicBufferProducer());
 #else
-    return a->mGraphicBufferProducer == b->mGraphicBufferProducer;
+    return a->getIGraphicBufferProducer() == b->getIGraphicBufferProducer();
 #endif
 }
 
@@ -382,25 +448,39 @@ nsecs_t Surface::now() const {
 }
 
 sp<IGraphicBufferProducer> Surface::getIGraphicBufferProducer() const {
+    Mutex::Autolock lock(mMutex);
     return mGraphicBufferProducer;
 }
 
 void Surface::setSidebandStream(const sp<NativeHandle>& stream) {
-    mGraphicBufferProducer->setSidebandStream(stream);
+#ifndef NO_BINDER
+    if (mQtiSurfaceGPPExtn) {
+        Mutex::Autolock lock(mMutex);
+        mGraphicBufferProducer->setSidebandStream(stream);
+        mQtiSurfaceGPPExtn->setSidebandStream(stream);
+        return;
+    }
+#endif
+    getIGraphicBufferProducer()->setSidebandStream(stream);
 }
 
 void Surface::allocateBuffers() {
-    uint32_t reqWidth = mReqWidth ? mReqWidth : mUserWidth;
-    uint32_t reqHeight = mReqHeight ? mReqHeight : mUserHeight;
-    mGraphicBufferProducer->allocateBuffers(reqWidth, reqHeight,
-            mReqFormat, mReqUsage);
+    ProducerOperation producer(*this);
+    IGraphicBufferProducer::DequeueBufferInput input;
+    {
+        Mutex::Autolock lock(mMutex);
+        if (producer.pinLocked() != OK) return;
+        getDequeueBufferInputLocked(&input);
+    }
+    producer->allocateBuffers(input.width, input.height, input.format, input.usage);
 }
 
 status_t Surface::allowAllocation(bool allowAllocation) {
-    return mGraphicBufferProducer->allowAllocation(allowAllocation);
+    return getIGraphicBufferProducer()->allowAllocation(allowAllocation);
 }
 
 status_t Surface::setGenerationNumber(uint32_t generation) {
+    Mutex::Autolock lock(mMutex);
     status_t result = mGraphicBufferProducer->setGenerationNumber(generation);
     if (result == NO_ERROR) {
         mGenerationNumber = generation;
@@ -419,16 +499,16 @@ uint64_t Surface::getNextFrameNumber() const {
 }
 
 String8 Surface::getConsumerName() const {
-    return mGraphicBufferProducer->getConsumerName();
+    return getIGraphicBufferProducer()->getConsumerName();
 }
 
 status_t Surface::setDequeueTimeout(nsecs_t timeout) {
-    return mGraphicBufferProducer->setDequeueTimeout(timeout);
+    return getIGraphicBufferProducer()->setDequeueTimeout(timeout);
 }
 
 status_t Surface::getLastQueuedBuffer(sp<GraphicBuffer>* outBuffer,
         sp<Fence>* outFence, float outTransformMatrix[16]) {
-    return mGraphicBufferProducer->getLastQueuedBuffer(outBuffer, outFence,
+    return getIGraphicBufferProducer()->getLastQueuedBuffer(outBuffer, outFence,
             outTransformMatrix);
 }
 
@@ -839,12 +919,15 @@ int Surface::setSwapInterval(int interval) {
     if (interval > maxSwapInterval)
         interval = maxSwapInterval;
 
-    const bool wasSwapIntervalZero = mSwapIntervalZero;
-    mSwapIntervalZero = (interval == 0);
-
-    if (mSwapIntervalZero != wasSwapIntervalZero) {
-        mGraphicBufferProducer->setAsyncMode(mSwapIntervalZero);
+    ProducerOperation producer(*this);
+    const bool swapIntervalZero = interval == 0;
+    {
+        Mutex::Autolock lock(mMutex);
+        if (swapIntervalZero == mSwapIntervalZero) return NO_ERROR;
+        if (producer.pinLocked() != OK) return NO_ERROR;
+        mSwapIntervalZero = swapIntervalZero;
     }
+    producer->setAsyncMode(swapIntervalZero);
 
     return NO_ERROR;
 }
@@ -869,6 +952,7 @@ int Surface::dequeueBuffer(sp<GraphicBuffer>* buffer, int* fenceFd) {
     }
     SURF_LOGV("Surface::dequeueBuffer");
 
+    ProducerOperation producer(*this);
     IGraphicBufferProducer::DequeueBufferInput dqInput;
     {
         Mutex::Autolock lock(mMutex);
@@ -876,6 +960,14 @@ int Surface::dequeueBuffer(sp<GraphicBuffer>* buffer, int* fenceFd) {
             mRemovedBuffers.clear();
         }
 
+#ifndef NO_BINDER
+        if (mQtiSurfaceGPPExtn) {
+            const status_t status = mQtiSurfaceGPPExtn->DynamicEnable();
+            if (status != OK) return status;
+        }
+#endif
+
+        if (const status_t status = producer.pinLocked(); status != OK) return status;
         getDequeueBufferInputLocked(&dqInput);
 
         if (mSharedBufferMode && mAutoRefresh && mSharedBufferSlot !=
@@ -894,12 +986,15 @@ int Surface::dequeueBuffer(sp<GraphicBuffer>* buffer, int* fenceFd) {
     nsecs_t startTime = systemTime();
 
     FrameEventHistoryDelta frameTimestamps;
-    status_t result = mGraphicBufferProducer->dequeueBuffer(&buf, &fence, dqInput.width,
-                                                            dqInput.height, dqInput.format,
-                                                            dqInput.usage, &mBufferAge,
-                                                            dqInput.getTimestamps ?
-                                                                    &frameTimestamps : nullptr);
-    mLastDequeueDuration = systemTime() - startTime;
+    uint64_t bufferAge = 0;
+    status_t result = producer->dequeueBuffer(&buf, &fence, dqInput.width, dqInput.height,
+                                              dqInput.format, dqInput.usage, &bufferAge,
+                                              dqInput.getTimestamps ? &frameTimestamps : nullptr);
+    // Measure the producer call only, not the wait for mMutex.
+    const nsecs_t dequeueDuration = systemTime() - startTime;
+    Mutex::Autolock lock(mMutex);
+    if (!producer.isCurrentLocked()) return result < 0 ? result : NO_INIT;
+    mLastDequeueDuration = dequeueDuration;
 
     if (result < 0) {
         SURF_LOGV("dequeueBuffer: IGraphicBufferProducer::dequeueBuffer"
@@ -914,10 +1009,9 @@ int Surface::dequeueBuffer(sp<GraphicBuffer>* buffer, int* fenceFd) {
         return FAILED_TRANSACTION;
     }
 
-    Mutex::Autolock lock(mMutex);
-
     // Write this while holding the mutex
     mLastDequeueStartTime = startTime;
+    mBufferAge = bufferAge;
 
     sp<GraphicBuffer>& gbuf(mSlots[buf].buffer);
 
@@ -941,10 +1035,10 @@ int Surface::dequeueBuffer(sp<GraphicBuffer>* buffer, int* fenceFd) {
         if (mReportRemovedBuffers && (gbuf != nullptr)) {
             mRemovedBuffers.push_back(gbuf);
         }
-        result = mGraphicBufferProducer->requestBuffer(buf, &gbuf);
+        result = producer->requestBuffer(buf, &gbuf);
         if (result != NO_ERROR) {
             SURF_LOGE("dequeueBuffer: IGraphicBufferProducer::requestBuffer failed: %d", result);
-            mGraphicBufferProducer->cancelBuffer(buf, fence);
+            producer->cancelBuffer(buf, fence);
             return result;
         }
     }
@@ -1057,20 +1151,28 @@ int Surface::dequeueBuffers(std::vector<BatchBuffer>* buffers) {
         return BAD_VALUE;
     }
 
-    if (mSharedBufferMode) {
-        SURF_LOGE("%s: batch operation is not supported in shared buffer mode!", __FUNCTION__);
-        return INVALID_OPERATION;
-    }
-
+    ProducerOperation producer(*this);
     size_t numBufferRequested = buffers->size();
     DequeueBufferInput input;
 
     {
         Mutex::Autolock lock(mMutex);
+        if (mSharedBufferMode) {
+            SURF_LOGE("%s: batch operation is not supported in shared buffer mode!", __FUNCTION__);
+            return INVALID_OPERATION;
+        }
         if (mReportRemovedBuffers) {
             mRemovedBuffers.clear();
         }
 
+#ifndef NO_BINDER
+        if (mQtiSurfaceGPPExtn) {
+            const status_t status = mQtiSurfaceGPPExtn->DynamicEnable();
+            if (status != OK) return status;
+        }
+#endif
+
+        if (const status_t status = producer.pinLocked(); status != OK) return status;
         getDequeueBufferInputLocked(&input);
     } // Drop the lock so that we can still touch the Surface while blocking in IGBP::dequeueBuffers
 
@@ -1079,9 +1181,12 @@ int Surface::dequeueBuffers(std::vector<BatchBuffer>* buffers) {
 
     nsecs_t startTime = systemTime();
 
-    status_t result = mGraphicBufferProducer->dequeueBuffers(dequeueInput, &dequeueOutput);
-
-    mLastDequeueDuration = systemTime() - startTime;
+    status_t result = producer->dequeueBuffers(dequeueInput, &dequeueOutput);
+    // Measure the producer call only, not the wait for mMutex.
+    const nsecs_t dequeueDuration = systemTime() - startTime;
+    Mutex::Autolock lock(mMutex);
+    if (!producer.isCurrentLocked()) return result < 0 ? result : NO_INIT;
+    mLastDequeueDuration = dequeueDuration;
 
     if (result < 0) {
         SURF_LOGV("%s: IGraphicBufferProducer::dequeueBuffers"
@@ -1093,17 +1198,21 @@ int Surface::dequeueBuffers(std::vector<BatchBuffer>* buffers) {
     std::vector<CancelBufferInput> cancelBufferInputs;
     cancelBufferInputs.reserve(numBufferRequested);
     std::vector<status_t> cancelBufferOutputs;
-    for (size_t i = 0; i < numBufferRequested; i++) {
-        if (dequeueOutput[i].result >= 0) {
+    for (const auto& output : dequeueOutput) {
+        if (output.result >= 0) {
             CancelBufferInput& input = cancelBufferInputs.emplace_back();
-            input.slot = dequeueOutput[i].slot;
-            input.fence = dequeueOutput[i].fence;
+            input.slot = output.slot;
+            input.fence = output.fence;
         }
+    }
+    if (dequeueOutput.size() != numBufferRequested) {
+        producer->cancelBuffers(cancelBufferInputs, &cancelBufferOutputs);
+        return FAILED_TRANSACTION;
     }
 
     for (const auto& output : dequeueOutput) {
         if (output.result < 0) {
-            mGraphicBufferProducer->cancelBuffers(cancelBufferInputs, &cancelBufferOutputs);
+            producer->cancelBuffers(cancelBufferInputs, &cancelBufferOutputs);
             SURF_LOGV("%s: IGraphicBufferProducer::dequeueBuffers"
                       "(%d, %d, %d, %#" PRIx64 ") failed: %d",
                       __FUNCTION__, input.width, input.height, input.format, input.usage,
@@ -1112,7 +1221,7 @@ int Surface::dequeueBuffers(std::vector<BatchBuffer>* buffers) {
         }
 
         if (output.slot < 0 || output.slot >= (int)mSlots.size()) {
-            mGraphicBufferProducer->cancelBuffers(cancelBufferInputs, &cancelBufferOutputs);
+            producer->cancelBuffers(cancelBufferInputs, &cancelBufferOutputs);
             SURF_LOGE("%s: IGraphicBufferProducer returned invalid slot number %d", __FUNCTION__,
                       output.slot);
             android_errorWriteLog(0x534e4554, "36991414"); // SafetyNet logging
@@ -1120,7 +1229,7 @@ int Surface::dequeueBuffers(std::vector<BatchBuffer>* buffers) {
         }
 
         if (input.getTimestamps && !output.timestamps.has_value()) {
-            mGraphicBufferProducer->cancelBuffers(cancelBufferInputs, &cancelBufferOutputs);
+            producer->cancelBuffers(cancelBufferInputs, &cancelBufferOutputs);
             SURF_LOGE("%s: no frame timestamp returns!", __FUNCTION__);
             return FAILED_TRANSACTION;
         }
@@ -1129,8 +1238,6 @@ int Surface::dequeueBuffers(std::vector<BatchBuffer>* buffers) {
         SURF_LOGE_IF(output.fence == nullptr, "%s: received null Fence! slot=%d", __FUNCTION__,
                      output.slot);
     }
-
-    Mutex::Autolock lock(mMutex);
 
     // Write this while holding the mutex
     mLastDequeueStartTime = startTime;
@@ -1160,11 +1267,11 @@ int Surface::dequeueBuffers(std::vector<BatchBuffer>* buffers) {
     // Batch request Buffer
     std::vector<RequestBufferOutput> reqBufferOutput;
     if (requestBufferSlots.size() > 0) {
-        result = mGraphicBufferProducer->requestBuffers(requestBufferSlots, &reqBufferOutput);
+        result = producer->requestBuffers(requestBufferSlots, &reqBufferOutput);
         if (result != NO_ERROR) {
             SURF_LOGE("%s: IGraphicBufferProducer::requestBuffers failed: %d", __FUNCTION__,
                       result);
-            mGraphicBufferProducer->cancelBuffers(cancelBufferInputs, &cancelBufferOutputs);
+            producer->cancelBuffers(cancelBufferInputs, &cancelBufferOutputs);
             return result;
         }
 
@@ -1174,7 +1281,7 @@ int Surface::dequeueBuffers(std::vector<BatchBuffer>* buffers) {
                 SURF_LOGE("%s: IGraphicBufferProducer::requestBuffers failed at %zu-th buffer, "
                           "slot %d",
                           __FUNCTION__, i, requestBufferSlots[i]);
-                mGraphicBufferProducer->cancelBuffers(cancelBufferInputs, &cancelBufferOutputs);
+                producer->cancelBuffers(cancelBufferInputs, &cancelBufferOutputs);
                 return reqBufferOutput[i].result;
             }
         }
@@ -1471,6 +1578,7 @@ status_t Surface::queueBufferImpl(const sp<GraphicBuffer>& buffer, const sp<Fenc
 
     IGraphicBufferProducer::QueueBufferOutput igbpOutput;
     IGraphicBufferProducer::QueueBufferInput igbpInput;
+    ProducerOperation producer(*this);
     int slot;
     {
         Mutex::Autolock lock(mMutex);
@@ -1490,6 +1598,7 @@ status_t Surface::queueBufferImpl(const sp<GraphicBuffer>& buffer, const sp<Fenc
         if (mSharedBufferSlot == slot && mSharedBufferHasBeenQueued) {
             return OK;
         }
+        if (const status_t status = producer.pinLocked(); status != OK) return status;
 
         if (maybeSurfaceInput != nullptr) {
             igbpInput =
@@ -1518,10 +1627,14 @@ status_t Surface::queueBufferImpl(const sp<GraphicBuffer>& buffer, const sp<Fenc
     // ->   implementation calls IGraphicBufferConsumer::acquire/release immediately
     // -> SurfaceListener::onBufferReleased callback triggers automatically
     // ->   implementation calls Surface::dequeueBuffer
-    status_t err = mGraphicBufferProducer->queueBuffer(slot, igbpInput, &igbpOutput);
+    status_t err = producer->queueBuffer(slot, igbpInput, &igbpOutput);
     {
         Mutex::Autolock lock(mMutex);
 
+        if (!producer.isCurrentLocked()) {
+            mLeakedBuffers.erase(buffer);
+            return err == OK ? NO_INIT : err;
+        }
         if (igbpOutput.bufferReplaced) {
             mLastReplacedFrameId = igbpOutput.bufferReplacedFrameId;
         }
@@ -1568,6 +1681,11 @@ void Surface::onBufferQueuedLocked(int slot, const sp<Fence>& fence,
             (slot >= 0 && slot < (int)mSlots.size()) ? mSlots[slot].buffer : nullptr;
 #endif
     mDequeuedSlots.erase(slot);
+#ifndef NO_BINDER
+    if (mQtiSurfaceGPPExtn) {
+        mQtiSurfaceGPPExtn->setQueuedBufferSlot(slot);
+    }
+#endif
     if (mSlots[slot].requiresFreeOnReturn) {
         mSlots[slot].buffer = nullptr;
         mSlots[slot].requiresFreeOnReturn = false;
@@ -1660,6 +1778,7 @@ int Surface::queueBuffers(const std::vector<BatchQueuedBuffer>& buffers,
     std::vector<sp<Fence>> bufferFences(numBuffers);
     std::vector<sp<GraphicBuffer>> deletedLeakedBuffers;
 
+    ProducerOperation producer(*this);
     int err;
     {
         Mutex::Autolock lock(mMutex);
@@ -1702,18 +1821,28 @@ int Surface::queueBuffers(const std::vector<BatchQueuedBuffer>& buffers,
             bufferFences[batchIdx] = input.fence;
             igbpQueueBufferInputs[batchIdx] = input;
         }
+        if (const status_t status = producer.pinLocked(); status != OK) return status;
     }
     nsecs_t now = systemTime();
-    err = mGraphicBufferProducer->queueBuffers(igbpQueueBufferInputs, &igbpQueueBufferOutputs);
+    err = producer->queueBuffers(igbpQueueBufferInputs, &igbpQueueBufferOutputs);
     {
         Mutex::Autolock lock(mMutex);
 
+        if (!producer.isCurrentLocked()) {
+            for (const auto& batchBuffer : buffers) {
+                mLeakedBuffers.erase(GraphicBuffer::from(batchBuffer.buffer));
+            }
+            return err == OK ? NO_INIT : err;
+        }
         if (!igbpQueueBufferOutputs.empty() && igbpQueueBufferOutputs.back().bufferReplaced) {
             mLastReplacedFrameId = igbpQueueBufferOutputs.back().bufferReplacedFrameId;
         }
         mLastQueueDuration = systemTime() - now;
         if (err != OK) {
             SURF_LOGE("%s: error queuing buffer, %d", __FUNCTION__, err);
+        }
+        if (igbpQueueBufferOutputs.size() != numBuffers) {
+            return err == OK ? FAILED_TRANSACTION : err;
         }
 
         for (size_t batchIdx = 0; batchIdx < numBuffers; batchIdx++) {
@@ -1857,7 +1986,16 @@ int Surface::query(int what, int* value) const {
             }
         }
     }
-    return mGraphicBufferProducer->query(what, value);
+#ifndef NO_BINDER
+    if (mQtiSurfaceGPPExtn) {
+        Mutex::Autolock lock(mMutex);
+        if (mQtiSurfaceGPPExtn->IsGPPEnabled()) {
+            return mQtiSurfaceGPPExtn->query(what, value);
+        }
+        return mGraphicBufferProducer->query(what, value);
+    }
+#endif
+    return getIGraphicBufferProducer()->query(what, value);
 }
 
 int Surface::perform(int operation, va_list args)
@@ -2075,6 +2213,7 @@ int Surface::dispatchSetUsage64(va_list args) {
 int Surface::dispatchSetOnDroppedCallback(va_list args) {
     ANativeWindow_OnDroppedCallback callback = va_arg(args, ANativeWindow_OnDroppedCallback);
     void* data = va_arg(args, void*);
+    Mutex::Autolock lock(mMutex);
     if (mListenerProxy) {
         mListenerProxy->setOnDroppedCallback(callback, data);
     }
@@ -2085,6 +2224,7 @@ int Surface::dispatchSetOnDroppedCallback(va_list args) {
 int Surface::dispatchSetOnAcquiredCallback(va_list args) {
     ANativeWindow_OnAcquiredCallback callback = va_arg(args, ANativeWindow_OnAcquiredCallback);
     void* data = va_arg(args, void*);
+    Mutex::Autolock lock(mMutex);
     if (mListenerProxy) {
         mListenerProxy->setOnAcquiredCallback(callback, data);
     }
@@ -2288,6 +2428,7 @@ int Surface::dispatchSetAutoPrerotation(va_list args) {
 
 int Surface::dispatchGetLastDequeueStartTime(va_list args) {
     int64_t* lastDequeueStartTime = va_arg(args, int64_t*);
+    Mutex::Autolock lock(mMutex);
     *lastDequeueStartTime = mLastDequeueStartTime;
     return NO_ERROR;
 }
@@ -2299,12 +2440,14 @@ int Surface::dispatchSetDequeueTimeout(va_list args) {
 
 int Surface::dispatchGetLastDequeueDuration(va_list args) {
     int64_t* lastDequeueDuration = va_arg(args, int64_t*);
+    Mutex::Autolock lock(mMutex);
     *lastDequeueDuration = mLastDequeueDuration;
     return NO_ERROR;
 }
 
 int Surface::dispatchGetLastQueueDuration(va_list args) {
     int64_t* lastQueueDuration = va_arg(args, int64_t*);
+    Mutex::Autolock lock(mMutex);
     *lastQueueDuration = mLastQueueDuration;
     return NO_ERROR;
 }
@@ -2386,7 +2529,7 @@ int Surface::dispatchGetLastQueuedBuffer(va_list args) {
     sp<GraphicBuffer> graphicBuffer;
     sp<Fence> spFence;
 
-    int result = mGraphicBufferProducer->getLastQueuedBuffer(&graphicBuffer, &spFence, matrix);
+    int result = getLastQueuedBuffer(&graphicBuffer, &spFence, matrix);
 
     if (graphicBuffer != nullptr) {
         *buffer = graphicBuffer->toAHardwareBuffer();
@@ -2413,7 +2556,8 @@ int Surface::dispatchGetLastQueuedBuffer2(va_list args) {
 
     Rect r;
     int result =
-            mGraphicBufferProducer->getLastQueuedBuffer(&graphicBuffer, &spFence, &r, transform);
+            getIGraphicBufferProducer()->getLastQueuedBuffer(&graphicBuffer, &spFence, &r,
+                                                            transform);
 
     if (graphicBuffer != nullptr) {
         *buffer = graphicBuffer->toAHardwareBuffer();
@@ -2495,16 +2639,42 @@ int Surface::connect(int api, const sp<SurfaceListener>& listener, bool reportBu
     ATRACE_CALL();
     SURF_LOGV("Surface::connect");
     Mutex::Autolock lock(mMutex);
+#ifndef NO_BINDER
+    // Disconnect and calls left from the previous connection run without mMutex.
+    // Wait for them, as a connect waited for mMutex before, so their cleanup cannot
+    // reset this connection and GPP cannot move their slots.
+    while (mQtiSurfaceGPPExtn &&
+           (mQtiSurfaceGPPExtn->mDisconnecting ||
+            (!mIsConnected && mQtiSurfaceGPPExtn->mSlotOperations != 0))) {
+        mQtiSurfaceGPPExtn->mSlotOperationsDone.wait(mMutex);
+    }
+#endif
     IGraphicBufferProducer::QueueBufferOutput output;
     mReportRemovedBuffers = reportBufferRemoval;
-
+    const auto previousListener = mListenerProxy;
     if (listener != nullptr) {
         mListenerProxy = sp<ProducerListenerProxy>::make(wp<Surface>::fromExisting(this), listener,
                                                          needsAcquiredNotify, needsDroppedNotify);
     }
+#ifndef NO_BINDER
+    else if (mQtiSurfaceGPPExtn && mListenerProxy != nullptr && !mIsConnected) {
+        mListenerProxy = mListenerProxy->clone();
+    }
+#endif
 
-    int err =
-            mGraphicBufferProducer->connect(mListenerProxy, api, mProducerControlledByApp, &output);
+    int err;
+#ifndef NO_BINDER
+    if (mQtiSurfaceGPPExtn) {
+        err = mQtiSurfaceGPPExtn->Connect(api, &output);
+    } else
+#endif
+    {
+        err = mGraphicBufferProducer->connect(mListenerProxy, api, mProducerControlledByApp,
+                                              &output);
+    }
+    if (err != NO_ERROR) {
+        mListenerProxy = previousListener;
+    }
     if (err == NO_ERROR) {
         mDefaultWidth = output.width;
         mDefaultHeight = output.height;
@@ -2587,7 +2757,12 @@ int Surface::connect(int api, const sp<SurfaceListener>& listener, bool reportBu
 int Surface::disconnect(int api, IGraphicBufferProducer::DisconnectMode mode) {
     ATRACE_CALL();
     SURF_LOGV("Surface::disconnect");
-    int err = mGraphicBufferProducer->disconnect(api, mode);
+    ProducerOperation producer(*this);
+    {
+        Mutex::Autolock lock(mMutex);
+        if (const status_t status = producer.pinLocked(true); status != OK) return status;
+    }
+    int err = producer->disconnect(api, mode);
     if (err == BAD_VALUE) {
         SURF_LOGE("Surface failed to disconnect with error %d (%s). Likely the wrong API was "
                   "requested (%d). Not cleaning up internals.",
@@ -2601,6 +2776,11 @@ int Surface::disconnect(int api, IGraphicBufferProducer::DisconnectMode mode) {
                  statusToString(err).c_str());
 
     Mutex::Autolock lock(mMutex);
+#ifndef NO_BINDER
+    if (mQtiSurfaceGPPExtn) {
+        ++mQtiSurfaceGPPExtn->mConnectionGeneration;
+    }
+#endif
     mRemovedBuffers.clear();
     mSharedBufferSlot = BufferItem::INVALID_BUFFER_SLOT;
     mSharedBufferHasBeenQueued = false;
@@ -2629,16 +2809,21 @@ int Surface::disconnect(int api, IGraphicBufferProducer::DisconnectMode mode) {
         mConnectedToCpu = false;
     }
 
-    std::scoped_lock _dl(mDebugMutex);
-    // Keep the old name in case we get subsequent calls, for logging.
-    mDebugName = mDebugName + "-DISCONNECTED";
-    mId = 0;
+    {
+        std::scoped_lock _dl(mDebugMutex);
+        // Keep the old name in case we get subsequent calls, for logging.
+        mDebugName = mDebugName + "-DISCONNECTED";
+        mId = 0;
+    }
     mIsConnected = false;
 
 #if !defined(NO_BINDER)
     if (mSurfaceDeathListener != nullptr) {
         IInterface::asBinder(mGraphicBufferProducer)->unlinkToDeath(mSurfaceDeathListener);
         mSurfaceDeathListener = nullptr;
+    }
+    if (mQtiSurfaceGPPExtn) {
+        mQtiSurfaceGPPExtn->Disconnect();
     }
 #endif // !defined(NO_BINDER)
 
@@ -2672,15 +2857,26 @@ int Surface::detachNextBuffer(sp<GraphicBuffer>* outBuffer,
         return BAD_VALUE;
     }
 
+    ProducerOperation producer(*this);
+    {
+        Mutex::Autolock lock(mMutex);
+#ifndef NO_BINDER
+        if (mQtiSurfaceGPPExtn) {
+            const status_t status = mQtiSurfaceGPPExtn->DynamicEnable();
+            if (status != OK) return status;
+        }
+#endif
+        if (const status_t status = producer.pinLocked(); status != OK) return status;
+    }
     sp<GraphicBuffer> buffer(nullptr);
     sp<Fence> fence(nullptr);
-    status_t result = mGraphicBufferProducer->detachNextBuffer(
-            &buffer, &fence);
+    status_t result = producer->detachNextBuffer(&buffer, &fence);
     if (result != NO_ERROR) {
         return result;
     }
 
     Mutex::Autolock lock(mMutex);
+    if (!producer.isCurrentLocked()) return NO_INIT;
     if (mReportRemovedBuffers) {
         mRemovedBuffers.clear();
     }
@@ -2823,6 +3019,12 @@ int Surface::setBufferCount(int bufferCount)
                     bufferCount - minUndequeuedBuffers);
         }
     }
+
+#ifndef NO_BINDER
+    if (err == NO_ERROR && mQtiSurfaceGPPExtn) {
+        mQtiSurfaceGPPExtn->setBufferCount(bufferCount);
+    }
+#endif
 
     SURF_LOGE_IF(err, "IGraphicBufferProducer::setBufferCount(%d) returned %s", bufferCount,
                  strerror(-err));
@@ -3113,8 +3315,10 @@ void Surface::clearBuffersForDisconnectLocked() {
 }
 
 status_t Surface::getAndFlushBuffersFromSlots(const std::vector<int32_t>& slots,
-        std::vector<sp<GraphicBuffer>>* outBuffers) {
+        std::vector<sp<GraphicBuffer>>* outBuffers, const ProducerListenerProxy* listener) {
     SURF_LOGV("Surface::getAndFlushBuffersFromSlots");
+    Mutex::Autolock lock(mMutex);
+    if (mListenerProxy.get() != listener || !mIsConnected) return NO_INIT;
     for (int32_t i : slots) {
         if (i < 0 || i >= (int)mSlots.size()) {
             SURF_LOGE("%s: Invalid slotIndex: %d", __FUNCTION__, i);
@@ -3122,7 +3326,6 @@ status_t Surface::getAndFlushBuffersFromSlots(const std::vector<int32_t>& slots,
         }
     }
 
-    Mutex::Autolock lock(mMutex);
     for (int32_t i : slots) {
         if (mSlots[i].buffer == nullptr) {
             SURF_LOGW("%s: Discarded slot %d doesn't contain buffer!", __FUNCTION__, i);
@@ -3411,6 +3614,11 @@ int Surface::setAutoPrerotation(bool autoPrerotation) {
     status_t err = mGraphicBufferProducer->setAutoPrerotation(autoPrerotation);
     if (err == NO_ERROR) {
         mAutoPrerotation = autoPrerotation;
+#ifndef NO_BINDER
+        if (mQtiSurfaceGPPExtn) {
+            mQtiSurfaceGPPExtn->setAutoPrerotation(autoPrerotation);
+        }
+#endif
     }
     SURF_LOGE_IF(err, "IGraphicBufferProducer::setAutoPrerotation(%d) returned %s", autoPrerotation,
                  strerror(-err));
@@ -3425,7 +3633,8 @@ void Surface::ProducerListenerProxy::onBuffersDiscarded(const std::vector<int32_
     }
 
     std::vector<sp<GraphicBuffer>> discardedBufs;
-    status_t res = parent->getAndFlushBuffersFromSlots(slots, &discardedBufs);
+    status_t res = parent->getAndFlushBuffersFromSlots(slots, &discardedBufs, this);
+    if (res == NO_INIT) return;
     if (res != OK) {
         ALOGE("%s: Failed to get buffers from slots: %s(%d)", __FUNCTION__,
                 strerror(-res), res);
@@ -3435,10 +3644,32 @@ void Surface::ProducerListenerProxy::onBuffersDiscarded(const std::vector<int32_
     mSurfaceListener->onBuffersDiscarded(discardedBufs);
 }
 
+sp<Surface::ProducerListenerProxy> Surface::ProducerListenerProxy::clone() {
+    std::scoped_lock lock(mMutex);
+    auto listener = sp<ProducerListenerProxy>::make(mParent, mSurfaceListener, mNeedsAcquiredNotify,
+                                                    mNeedsDroppedNotify);
+    listener->setOnAcquiredCallback(mOnAcquiredCallback, mOnAcquiredCallbackData);
+    listener->setOnDroppedCallback(mOnDroppedCallback, mOnDroppedCallbackData);
+    return listener;
+}
+
 status_t Surface::setFrameRate(float frameRate, int8_t compatibility,
                                int8_t changeFrameRateStrategy) {
-    status_t err = mGraphicBufferProducer->setFrameRate(frameRate, compatibility,
-                                                        changeFrameRateStrategy);
+#ifndef NO_BINDER
+    if (mQtiSurfaceGPPExtn) {
+        Mutex::Autolock lock(mMutex);
+        status_t err = mGraphicBufferProducer->setFrameRate(frameRate, compatibility,
+                                                            changeFrameRateStrategy);
+        SURF_LOGE_IF(err, "IGraphicBufferProducer::setFrameRate(%.2f) returned %s", frameRate,
+                     strerror(-err));
+        if (err == NO_ERROR) {
+            mQtiSurfaceGPPExtn->setFrameRate(frameRate, compatibility, changeFrameRateStrategy);
+        }
+        return err;
+    }
+#endif
+    status_t err = getIGraphicBufferProducer()->setFrameRate(frameRate, compatibility,
+                                                            changeFrameRateStrategy);
     SURF_LOGE_IF(err, "IGraphicBufferProducer::setFrameRate(%.2f) returned %s", frameRate,
                  strerror(-err));
     return err;
@@ -3451,14 +3682,14 @@ status_t Surface::setFrameTimelineInfo(uint64_t /*frameNumber*/,
 }
 
 status_t Surface::setProducerThrottlingEnabled(bool enabled) {
-    status_t err = mGraphicBufferProducer->setProducerThrottlingEnabled(enabled);
+    status_t err = getIGraphicBufferProducer()->setProducerThrottlingEnabled(enabled);
     SURF_LOGE_IF(err, "IGraphicBufferProducer::setProducerThrottlingEnabled(%s) returned %s",
                  enabled ? "true" : "false", strerror(-err));
     return err;
 }
 
 status_t Surface::isProducerThrottlingEnabled(bool* outEnabled) const {
-    status_t err = mGraphicBufferProducer->isProducerThrottlingEnabled(outEnabled);
+    status_t err = getIGraphicBufferProducer()->isProducerThrottlingEnabled(outEnabled);
     return err;
 }
 
@@ -3474,7 +3705,17 @@ status_t Surface::setAdditionalOptions(const std::vector<gui::AdditionalOptions>
 #endif
 
 status_t Surface::setPresentMode(int32_t mode) {
-    return mGraphicBufferProducer->setPresentMode(mode);
+#ifndef NO_BINDER
+    if (mQtiSurfaceGPPExtn) {
+        Mutex::Autolock lock(mMutex);
+        const status_t err = mGraphicBufferProducer->setPresentMode(mode);
+        if (err == NO_ERROR) {
+            mQtiSurfaceGPPExtn->setPresentMode(mode);
+        }
+        return err;
+    }
+#endif
+    return getIGraphicBufferProducer()->setPresentMode(mode);
 }
 
 sp<IBinder> Surface::getSurfaceControlHandle() const {

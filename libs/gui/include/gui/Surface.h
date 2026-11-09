@@ -31,6 +31,7 @@
 #include <utils/RefBase.h>
 #include <utils/String8.h>
 
+#include <memory>
 #include <optional>
 #include <shared_mutex>
 #include <unordered_set>
@@ -40,6 +41,10 @@ namespace android {
 class GraphicBuffer;
 
 #ifndef NO_BINDER
+namespace libguiextension {
+class QtiSurfaceExtensionGPP;
+}
+
 namespace hardware {
 namespace graphics {
 namespace bufferqueue {
@@ -239,7 +244,7 @@ public:
         int val;
         if (window->query(window, NATIVE_WINDOW_CONCRETE_TYPE, &val) >= 0 &&
             val == NATIVE_WINDOW_SURFACE) {
-            return ((Surface*) window)->mGraphicBufferProducer;
+            return static_cast<Surface*>(window)->getIGraphicBufferProducer();
         }
         return nullptr;
     }
@@ -620,6 +625,7 @@ protected:
         void setOnDroppedCallback(ANativeWindow_OnDroppedCallback onDroppedCallback, void* data);
 
         void setOnAcquiredCallback(ANativeWindow_OnAcquiredCallback onAcquiredCallback, void* data);
+        sp<ProducerListenerProxy> clone();
 
 #if COM_ANDROID_GRAPHICS_LIBGUI_FLAGS(BQ_CONSUMER_ATTACH_CALLBACK)
         virtual void onBufferAttached() override { mSurfaceListener->onBufferAttached(); }
@@ -692,6 +698,7 @@ protected:
     // mSurfaceTexture is the interface to the surface texture server. All
     // operations on the surface texture client ultimately translate into
     // interactions with the server using this interface.
+    // GPP can replace the producer under mMutex after construction.
     // TODO: rename to mBufferProducer
     sp<IGraphicBufferProducer> mGraphicBufferProducer;
 
@@ -904,7 +911,9 @@ protected:
     // is currently dequeued then it won't be flushed and won't be returned
     // in outBuffers.
     status_t getAndFlushBuffersFromSlots(const std::vector<int32_t>& slots,
-            std::vector<sp<GraphicBuffer>>* outBuffers);
+            std::vector<sp<GraphicBuffer>>* outBuffers, const ProducerListenerProxy* listener);
+
+    class ProducerOperation;
 
     // Buffers that are successfully dequeued/attached and handed to clients
     std::unordered_set<int> mDequeuedSlots;
@@ -924,6 +933,12 @@ protected:
     int32_t mGedPid = -1;
     bool mGedIsSurfaceFlinger = false;
     uint64_t mGedWndId = 0;
+
+#ifndef NO_BINDER
+    friend class libguiextension::QtiSurfaceExtensionGPP;
+    std::unique_ptr<libguiextension::QtiSurfaceExtensionGPP> mQtiSurfaceGPPExtn;
+
+#endif
 };
 
 } // namespace android
