@@ -689,7 +689,13 @@ static const CosGlassLayers& cosGlassLayers(int32_t material) {
     // Explicit opt-in dock material. Keep the regular COS materials and shade unchanged.
     static const CosGlassLayers dock{SkV4{6, 0, 0, 0},
                                      {argb(0xFFD4D4D4), argb(0), argb(0), argb(0)}};
+    // The bouncer glass, over a full screen rect with no rim. Blended like the panel, so that the
+    // wallpaper keeps its color and dark ones stay dark.
+    static const CosGlassLayers bouncer{SkV4{5, 2, 0, 0},
+                                        {argb(0x73262626), argb(0x66A6A6A6), argb(0), argb(0)}};
     switch (material) {
+        case 12:
+            return bouncer;
         case 11:
             return dock;
         case 2:
