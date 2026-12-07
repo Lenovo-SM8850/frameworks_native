@@ -257,9 +257,36 @@ static inline std::pair<SkRRect, SkRRect> getBoundsAndClip(
     return {SkRRect::MakeRect(bounds), clip};
 }
 
+// The glass the ColorOS shade draws behind itself over its whole window: the panel materials (5
+// and 6) and the bouncer's (13). It carries the shade's tint, and SystemUI keeps its region for
+// as long as that shade is up, down to the lowest alpha a region can have while the glass is away.
+static inline bool isShadeBackdropGlass(const BlurRegion& region) {
+    return region.material == 5 || region.material == 6 || region.material == 13;
+}
+
+// Such a region while its glass is away. It only tells that the shade draws its own glass, so
+// it is neither blurred nor drawn.
+static inline bool isShadeBackdropMarker(const BlurRegion& region) {
+    return isShadeBackdropGlass(region) && region.alpha < 1.5f / 255.0f;
+}
+
+static inline bool hasShadeBackdropGlass(const android::renderengine::LayerSettings& layer) {
+    for (const BlurRegion& region : layer.blurRegions) {
+        if (isShadeBackdropGlass(region)) return true;
+    }
+    return false;
+}
+
+static inline bool hasBlurRegions(const android::renderengine::LayerSettings& layer) {
+    for (const BlurRegion& region : layer.blurRegions) {
+        if (!isShadeBackdropMarker(region)) return true;
+    }
+    return false;
+}
+
 static inline bool layerSamplesBehind(const android::renderengine::LayerSettings& layer,
                                       bool colorTransformModifiesAlpha) {
-    if (layer.backgroundBlurRadius > 0 || layer.blurRegions.size() ||
+    if (layer.backgroundBlurRadius > 0 || hasBlurRegions(layer) ||
         layer.postProcessTarget == LayerSettings::SampleTarget::Behind) {
         // return false if the content is opaque and would therefore occlude the blur
         const bool opaqueContent = !layer.source.buffer.buffer || layer.source.buffer.isOpaque;
@@ -1112,7 +1139,8 @@ void SkiaRenderEngine::drawLayersInternal(
                 requiresCompositionLayer = true;
             }
             for (auto region : layer.blurRegions) {
-                if (region.blurRadius < mBlurFilter->getMaxCrossFadeRadius()) {
+                if (!isShadeBackdropMarker(region) &&
+                    region.blurRadius < mBlurFilter->getMaxCrossFadeRadius()) {
                     requiresCompositionLayer = true;
                 }
             }
@@ -1280,7 +1308,8 @@ void SkiaRenderEngine::drawLayersInternal(
                         requiresCrossFadeWithBlurInput = true;
                     }
                     for (auto region : layer.blurRegions) {
-                        if (region.blurRadius < mBlurFilter->getMaxCrossFadeRadius()) {
+                        if (!isShadeBackdropMarker(region) &&
+                            region.blurRadius < mBlurFilter->getMaxCrossFadeRadius()) {
                             requiresCrossFadeWithBlurInput = true;
                         }
                     }
@@ -1334,9 +1363,12 @@ void SkiaRenderEngine::drawLayersInternal(
                     mBlurFilter->setInputImageScale(1.0f);
 
                     // Only the shade's backdrop is Liquid Glass; any other window blur, such as
-                    // home's wallpaper blur while an app closes, stays a plain blur.
+                    // home's wallpaper blur while an app closes, stays a plain blur. So does the
+                    // backdrop of a shade that draws its own glass over it: the window blur's
+                    // tint would show through that glass while it fades.
+                    const bool ownGlass = hasShadeBackdropGlass(layer);
                     const int32_t material =
-                            layer.name.starts_with("VRI-NotificationShade#") ? 0 : -1;
+                            layer.name.starts_with("VRI-NotificationShade#") && !ownGlass ? 0 : -1;
                     mBlurFilter->drawBlurRegion(canvas, bounds, layer.backgroundBlurRadius,
                                                 layer.backgroundBlurScale, 1.0f, blurRect,
                                                 temporaryBlurredImage, blurInput, material);
@@ -1354,7 +1386,8 @@ void SkiaRenderEngine::drawLayersInternal(
                     ftl::SmallMap<uint32_t, BlurRegionList, 2> regionsPerRadius;
                     for (const bool panel : {true, false}) {
                         for (const BlurRegion& region : layer.blurRegions) {
-                            if (region.blurRadius > 0 && (region.material >= 5) == panel) {
+                            if (region.blurRadius > 0 && !isShadeBackdropMarker(region) &&
+                                (region.material >= 5) == panel) {
                                 const auto& [entry, _] =
                                         regionsPerRadius.try_emplace(region.blurRadius,
                                                                      BlurRegionList());
