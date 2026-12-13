@@ -242,6 +242,7 @@ public:
                     state.epoch.fetch_add(1);
                     state.serviceDied.store(true);
                 }
+                state.mPublished.notify_all();
                 state.mWake.notify_one();
                 // A paused layer has no new buffer to trigger a redraw.
                 requestRepaint();
@@ -376,45 +377,58 @@ public:
         Request retiredRequest;
         request.outputDataspace = outputDataspace;
         bool pending = false;
-        bool enqueue = false;
+        const auto started = std::chrono::steady_clock::now();
+        const auto& name = request.name;
         {
-            std::lock_guard lock(mQueueMutex);
-            if (const auto entry = mFrames.find(request.name); entry != mFrames.end())
-                frame = entry->second;
-            const bool compatible = serviceReady.load() && frame &&
-                    frame->epoch == epoch.load() && frame->matches(request, true);
-            const bool matching = compatible && frame->metadata == request.metadata &&
-                    frame->timestamp == request.timestamp;
-            const bool seeked = compatible &&
+            std::unique_lock lock(mQueueMutex);
+            auto lookup = [&]() -> std::shared_ptr<const Frame> {
+                auto entry = mFrames.find(name);
+                if (entry == mFrames.end() || !serviceReady.load() ||
+                    entry->second->epoch != epoch.load() ||
+                    !entry->second->matches(request, true)) return nullptr;
+                return entry->second;
+            };
+            auto same = [&](const std::shared_ptr<const Frame>& candidate) {
+                return candidate && candidate->timestamp == request.timestamp &&
+                        candidate->metadata == request.metadata;
+            };
+            frame = lookup();
+            const bool seeked = frame &&
                     std::abs(int64_t(request.timestamp - frame->timestamp)) > kSeekGapUs;
-            const auto now = std::chrono::steady_clock::now();
-            if (matching && frame->matches(request)) {
-                mLutWaits.erase(request.name);
-                mHoldExpired.erase(request.name);
-                mFailures.erase(request.name);
+            if (same(frame) && frame->matches(request)) {
+                mLutWaits.erase(name);
+                mHoldExpired.erase(name);
+                mFailures.erase(name);
             } else {
-                const auto waiting = mLutWaits.try_emplace(request.name, now).first->second;
-                const bool overdue = now - waiting >= std::chrono::milliseconds(500);
-                if (overdue) mHoldExpired.insert(request.name);
-                // A compatible prior LUT bridges frame and tone-map lag for up to 100 ms
-                // without a newly published LUT (the worker restarts that budget).
-                // A cold start, encoding change or seek must never expose raw DV.
-                const bool usable = compatible && !seeked &&
-                        (matching || now - waiting < std::chrono::milliseconds(100));
-                if (!usable) {
-                    frame.reset();
-                    pending = !mHoldExpired.count(request.name) && !mFailures.count(request.name);
-                }
-                request.serial = ++mSerials[request.name];
-                auto& queued = mRequests[request.name];
+                const bool toneOnly = same(frame);
+                const auto waitStart = mLutWaits.try_emplace(name, started).first->second;
+                if (started - waitStart >= std::chrono::milliseconds(500))
+                    mHoldExpired.insert(name);
+                const auto generation = epoch.load();
+                request.serial = ++mSerials[name];
+                auto& queued = mRequests[name];
                 retiredRequest = std::move(queued);
-                queued = std::move(request);
-                enqueue = true;
+                queued = request;
+                mWake.notify_one();
+                mHoldWake.notify_one();
+                // Keep asynchronous generation and same-frame tone refresh. A new
+                // video frame cannot borrow a transform from a different one.
+                if (!toneOnly) {
+                    const auto budget = std::chrono::milliseconds(!frame || seeked ? 16 : 6);
+                    frame.reset();
+                    if (!mHoldExpired.count(name) && !mFailures.count(name)) {
+                        mPublished.wait_until(lock, started + budget, [&] {
+                            if (epoch.load() != generation || mFailures.count(name) ||
+                                mHoldExpired.count(name) || !mSerials.count(name)) return true;
+                            auto candidate = lookup();
+                            if (!same(candidate)) return false;
+                            frame = std::move(candidate);
+                            return true;
+                        });
+                    }
+                    pending = !mHoldExpired.count(name) && !mFailures.count(name);
+                }
             }
-        }
-        if (enqueue) {
-            mWake.notify_one();
-            mHoldWake.notify_one();
         }
         if (!frame) {
             return {pending ? DolbyShaderStatus::Pending : DolbyShaderStatus::Error, nullptr};
@@ -478,6 +492,7 @@ public:
             mHoldExpired.erase(name);
             mFailures.erase(name);
         }
+        mPublished.notify_all();
         mWake.notify_one();
     }
 
@@ -504,7 +519,10 @@ private:
                     expired |= mHoldExpired.insert(name).second;
             }
             lock.unlock();
-            if (expired) requestRepaint();
+            if (expired) {
+                mPublished.notify_all();
+                requestRepaint();
+            }
             lock.lock();
         }
     }
@@ -574,6 +592,7 @@ private:
                             changed = mFailures.insert(name).second;
                         }
                     }
+                    mPublished.notify_all();
                     if (changed) requestRepaint();
                 }
                 entry = requests.erase(entry);
@@ -585,7 +604,7 @@ private:
     static constexpr int64_t kSeekGapUs = 100'000;
 
     std::mutex mQueueMutex;
-    std::condition_variable mWake;
+    std::condition_variable mWake, mPublished;
     std::condition_variable mHoldWake;
     std::unordered_set<std::string> mHoldExpired, mFailures;
     std::map<std::string, Request> mRequests;
