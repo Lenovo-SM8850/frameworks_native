@@ -163,9 +163,25 @@ void AdbdAuthContext::AllowUsbDevice(std::string_view buf) EXCLUDES(mutex_) {
     // sent a request to it: e.g. if adbd restarts while we have a pending
     // request.
     auto& [id, key, arg] = *dispatched_prompt_;
-    keys_.emplace(id, std::move(key));
+    keys_.emplace(id, key);
 
     callbacks_.key_authorized(arg, id);
+
+    // Connections from the same key that queued up behind this prompt were
+    // made before the user answered it: authorize them with this answer
+    // instead of asking again for each one.
+    for (auto it = pending_prompts_.begin(); it != pending_prompts_.end();) {
+      auto& [pending_id, pending_key, pending_arg] = *it;
+      if (pending_key != key) {
+        ++it;
+        continue;
+      }
+      LOG(INFO) << "adbd_auth: authorizing queued prompt " << pending_id
+                << " with the same key";
+      keys_.emplace(pending_id, std::move(pending_key));
+      callbacks_.key_authorized(pending_arg, pending_id);
+      it = pending_prompts_.erase(it);
+    }
     dispatched_prompt_ = std::nullopt;
   } else {
     LOG(WARNING)
@@ -463,6 +479,15 @@ void AdbdAuthContext::NotifyDisconnected(uint64_t id) EXCLUDES(mutex_) {
   std::lock_guard<std::mutex> lock(mutex_);
   auto it = keys_.find(id);
   if (it == keys_.end()) {
+    // A connection that closed while its prompt was still queued needs no
+    // answer anymore: drop the prompt so the user is not asked for it.
+    if (std::erase_if(pending_prompts_, [id](const auto& prompt) {
+          return std::get<0>(prompt) == id;
+        })) {
+      LOG(INFO) << "adbd_auth: dropped queued prompt " << id
+                << " of a closed connection";
+      return;
+    }
     LOG(DEBUG) << "adbd_auth: couldn't find public key to notify "
                   "disconnection, skipping";
     return;

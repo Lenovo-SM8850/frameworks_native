@@ -19,7 +19,10 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <memory>
+#include <mutex>
 #include <thread>
+#include <utility>
+#include <vector>
 #include <string.h>
 #include <unistd.h>
 
@@ -443,4 +446,57 @@ TEST(AdbAuthTest, AutoSetupAdbOverWifi) {
     ASSERT_EQ(parsed_packet.payload_case(),
               adb::proto::AdbdToFrameworkMessage::kAutoSetupAdbOverWifi);
     ASSERT_EQ(parsed_packet.auto_setup_adb_over_wifi().public_key(), public_key);
+}
+
+// Ids the key_authorized callback received, in order.
+static std::mutex authorized_mutex;
+static std::vector<uint64_t> authorized_ids;
+
+static void RecordAuthorized(void*, uint64_t id) {
+    std::lock_guard<std::mutex> lock(authorized_mutex);
+    authorized_ids.push_back(id);
+}
+
+static std::vector<uint64_t> TakeAuthorizedIds() {
+    std::lock_guard<std::mutex> lock(authorized_mutex);
+    return std::exchange(authorized_ids, {});
+}
+
+// Allowing a prompt also authorizes the queued prompts of the same key, and
+// only those: the next prompt the framework sees is another key's.
+TEST(AdbAuthTest, AllowAuthorizesQueuedPromptsOfSameKey) {
+    TakeAuthorizedIds();
+    AdbdAuthCallbacksV1 callbacks{};
+    callbacks.version = 1;
+    callbacks.key_authorized = RecordAuthorized;
+    auto runner = CreateContextRunner(callbacks);
+    Framework framework{};
+
+    auto* context = runner->Context();
+    uint64_t first = adbd_auth_prompt_user_with_id(context, "A", 1, nullptr);
+    adbd_auth_prompt_user_with_id(context, "B", 1, nullptr);
+    uint64_t second = adbd_auth_prompt_user_with_id(context, "A", 1, nullptr);
+    ASSERT_EQ("PKA", framework.Recv());
+
+    framework.Send("OK");
+    ASSERT_EQ("PKB", framework.Recv());
+    ASSERT_EQ((std::vector<uint64_t>{first, second}), TakeAuthorizedIds());
+}
+
+// A connection that closes while its prompt is queued is never prompted for.
+TEST(AdbAuthTest, DisconnectDropsQueuedPrompt) {
+    AdbdAuthCallbacksV1 callbacks{};
+    callbacks.version = 1;
+    auto runner = CreateContextRunner(callbacks);
+    Framework framework{};
+
+    auto* context = runner->Context();
+    adbd_auth_prompt_user_with_id(context, "A", 1, nullptr);
+    uint64_t closed = adbd_auth_prompt_user_with_id(context, "B", 1, nullptr);
+    adbd_auth_prompt_user_with_id(context, "C", 1, nullptr);
+    adbd_auth_notify_disconnect(context, closed);
+    ASSERT_EQ("PKA", framework.Recv());
+
+    framework.Send("NO");
+    ASSERT_EQ("PKC", framework.Recv());
 }
