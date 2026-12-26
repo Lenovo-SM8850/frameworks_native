@@ -30,6 +30,7 @@
 #include <android/native_window.h>
 #include <gui/BufferQueueCore.h>
 #include <gui/BufferQueueDefs.h>
+#include <gui/BufferQueueHelpers.h>
 
 #include <android/gui/IBLASTBufferQueue.h>
 
@@ -1062,6 +1063,9 @@ public:
 
 #if COM_ANDROID_GRAPHICS_LIBGUI_FLAGS(BQ_EXTENDEDALLOCATE)
     status_t setAdditionalOptions(const std::vector<gui::AdditionalOptions>& options) override {
+        if (BufferQueueHelpers::hasLegacyBufferQueueVtable(mBase.get())) {
+            return INVALID_OPERATION;
+        }
         return mBase->setAdditionalOptions(options);
     }
 #endif
@@ -1069,7 +1073,7 @@ public:
     status_t setPresentMode(int32_t mode) override { return mBase->setPresentMode(mode); }
 
     sp<gui::IBLASTBufferQueue> getBLASTBufferQueue() const override {
-        return mBase->getBLASTBufferQueue();
+        return BufferQueueHelpers::getBLASTBufferQueue(*mBase);
     }
 };
 
@@ -1702,7 +1706,8 @@ status_t BnGraphicBufferProducer::onTransact(
         }
         case GET_BLAST_BUFFER_QUEUE: {
             CHECK_INTERFACE(IGraphicBufferProducer, data, reply);
-            sp<gui::IBLASTBufferQueue> blastBufferQueue = getBLASTBufferQueue();
+            sp<gui::IBLASTBufferQueue> blastBufferQueue =
+                    BufferQueueHelpers::getBLASTBufferQueue(*this);
             reply->writeStrongBinder(IInterface::asBinder(blastBufferQueue));
             return NO_ERROR;
         }
@@ -1723,7 +1728,9 @@ status_t BnGraphicBufferProducer::onTransact(
                 }
                 opts.emplace_back(name, value);
             }
-            status_t result = setAdditionalOptions(opts);
+            status_t result = BufferQueueHelpers::hasLegacyBufferQueueVtable(this)
+                    ? INVALID_OPERATION
+                    : setAdditionalOptions(opts);
             reply->writeInt32(result);
             return NO_ERROR;
         }

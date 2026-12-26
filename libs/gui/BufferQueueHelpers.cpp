@@ -19,6 +19,10 @@
 
 #include <gui/BufferQueueHelpers.h>
 
+#if defined(__ANDROID__) && !defined(NO_BINDER)
+#include <dlfcn.h>
+#include <cstring>
+#endif
 #include <string_view>
 
 namespace android {
@@ -35,6 +39,26 @@ std::string_view presentModeToString(int32_t mode) {
         default:
             return "UNKNOWN_PRESENT_MODE";
     }
+}
+
+bool hasLegacyBufferQueueVtable([[maybe_unused]] const void* object) {
+#if defined(__ANDROID__) && !defined(NO_BINDER)
+    // These producers and listeners lack the new vtable slots. Identify the
+    // defining library without reading beyond the old vtable, including for
+    // secondary ConsumerListener bases with no exported type information.
+    const void* vtable;
+    std::memcpy(&vtable, object, sizeof(vtable));
+    Dl_info info{};
+    if (dladdr(vtable, &info) && info.dli_fname) {
+        std::string_view name(info.dli_fname);
+        if (auto slash = name.rfind('/'); slash != std::string_view::npos) {
+            name.remove_prefix(slash + 1);
+        }
+        return name == "libgpphexlpsession.so" || name == "libgppvppgfrcplussession.so" ||
+                name == "libwfdavenhancements.so";
+    }
+#endif
+    return false;
 }
 
 } // namespace BufferQueueHelpers

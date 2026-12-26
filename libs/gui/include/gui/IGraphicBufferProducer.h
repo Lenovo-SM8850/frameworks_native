@@ -769,13 +769,6 @@ public:
     // Returns whether CPU throttling is enabled for Vulkan/EGL producers
     virtual status_t isProducerThrottlingEnabled(bool* outEnabled) const;
 
-    // Gets the BLASTBufferQueue instance for this producer, if it exists.
-    virtual sp<gui::IBLASTBufferQueue> getBLASTBufferQueue() const;
-
-#if COM_ANDROID_GRAPHICS_LIBGUI_FLAGS(BQ_EXTENDEDALLOCATE)
-    virtual status_t setAdditionalOptions(const std::vector<gui::AdditionalOptions>& options);
-#endif
-
     // setPresentMode sets the buffer acquisition mode.
     virtual status_t setPresentMode(int32_t mode);
 
@@ -938,6 +931,13 @@ protected:
     // ProducerQueueParcelable object.
     virtual status_t exportToParcel(Parcel* parcel);
 #endif
+
+public:
+    // Append both methods after the last prebuilt slot, including exportToParcel with Binder.
+#if COM_ANDROID_GRAPHICS_LIBGUI_FLAGS(BQ_EXTENDEDALLOCATE)
+    virtual status_t setAdditionalOptions(const std::vector<gui::AdditionalOptions>& options);
+#endif
+    virtual sp<gui::IBLASTBufferQueue> getBLASTBufferQueue() const;
 };
 
 // ----------------------------------------------------------------------------

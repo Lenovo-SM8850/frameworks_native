@@ -2067,7 +2067,7 @@ sp<gui::IBLASTBufferQueue> BufferQueueProducer::getBLASTBufferQueue() const {
     if (mCore->mConsumerListener == nullptr) {
         return nullptr;
     }
-    return mCore->mConsumerListener->getBLASTBufferQueue();
+    return BufferQueueHelpers::getBLASTBufferQueue(*mCore->mConsumerListener);
 }
 
 #if COM_ANDROID_GRAPHICS_LIBGUI_FLAGS(BQ_EXTENDEDALLOCATE)

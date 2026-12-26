@@ -48,6 +48,7 @@
 #include <android/native_window.h>
 
 #include <android-base/strings.h>
+#include <gui/BufferQueueHelpers.h>
 #include <gui/FenceMonitor.h>
 #include <gui/TraceUtils.h>
 #include <utils/Errors.h>
@@ -393,7 +394,8 @@ void Surface::setForceRemoteBBQForTest(bool force) {
 sp<Surface> Surface::create(const sp<IGraphicBufferProducer>& bufferProducer, bool controlledByApp,
                             const sp<IBinder>& surfaceControlHandle) {
 #if !defined(NO_BINDER)
-    sp<gui::IBLASTBufferQueue> blastBufferQueue = bufferProducer->getBLASTBufferQueue();
+    sp<gui::IBLASTBufferQueue> blastBufferQueue =
+            BufferQueueHelpers::getBLASTBufferQueue(*bufferProducer);
     sp<IBinder> bbqBinder = IInterface::asBinder(blastBufferQueue);
     bool enableBBQAidl = com::android::graphics::libgui::flags::use_blast_buffer_queue_aidl();
     bool enableRemoteBBQ = com::android::graphics::libgui::flags::use_remote_blast_buffer_queue();
@@ -3944,6 +3946,9 @@ status_t Surface::setAdditionalOptions(const std::vector<gui::AdditionalOptions>
     }
 
     Mutex::Autolock lock(mMutex);
+    if (BufferQueueHelpers::hasLegacyBufferQueueVtable(mGraphicBufferProducer.get())) {
+        return INVALID_OPERATION;
+    }
     return mGraphicBufferProducer->setAdditionalOptions(options);
 }
 #endif

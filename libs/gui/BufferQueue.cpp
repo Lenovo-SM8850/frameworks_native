@@ -30,6 +30,7 @@ class IBLASTBufferQueue : public RefBase {};
 #include <gui/BufferQueue.h>
 #include <gui/BufferQueueConsumer.h>
 #include <gui/BufferQueueCore.h>
+#include <gui/BufferQueueHelpers.h>
 #include <gui/BufferQueueProducer.h>
 
 namespace android {
@@ -118,7 +119,7 @@ void BufferQueue::ProxyConsumerListener::onSetFrameRate(float frameRate, int8_t 
 sp<gui::IBLASTBufferQueue> BufferQueue::ProxyConsumerListener::getBLASTBufferQueue() const {
     sp<ConsumerListener> listener(mConsumerListener.promote());
     if (listener != nullptr) {
-        return listener->getBLASTBufferQueue();
+        return BufferQueueHelpers::getBLASTBufferQueue(*listener);
     }
     return nullptr;
 }

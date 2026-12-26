@@ -24,6 +24,14 @@
 namespace android {
 namespace BufferQueueHelpers {
 std::string_view presentModeToString(int32_t mode);
+
+bool hasLegacyBufferQueueVtable(const void* object);
+
+template <typename T>
+auto getBLASTBufferQueue(const T& object) -> decltype(object.getBLASTBufferQueue()) {
+    if (hasLegacyBufferQueueVtable(&object)) return nullptr;
+    return object.getBLASTBufferQueue();
+}
 } // namespace BufferQueueHelpers
 } // namespace android
 
