@@ -99,6 +99,7 @@ const SkString kEffectSource_LiquidGlassEffect(LENS_NORMAL_SKSL R"(
     uniform float saturation;
     uniform float gain;
     uniform float lift;
+    uniform float litCap;
     uniform float edgeClear;
     uniform float2 cap;
 
@@ -140,6 +141,11 @@ const SkString kEffectSource_LiquidGlassEffect(LENS_NORMAL_SKSL R"(
             half room = half(cap.y - cap.x);
             rgb *= (half(cap.x) + room * (1.0 - exp((half(cap.x) - luma) / room))) / luma;
         }
+        // By the light that a color really gives off, close to its square, or bright green and
+        // magenta would pass the limit.
+        rgb = max(rgb, half3(0.0));
+        half lit = sqrt(dot(rgb * rgb, half3(0.2126, 0.7152, 0.0722)));
+        if (lit > half(litCap)) rgb *= half(litCap) / lit;
 
         float facing = dot(n, normalize(float2(-0.6, -1.0)));
         float edge = pow(t, 6.0);
@@ -484,8 +490,10 @@ void BlurFilter::setDisplay(const std::string& namePlusId) {
 }
 
 bool BlurFilter::glassSamplesInput(int32_t material) const {
-    return mLiquidGlass &&
-            (material == 0 || material == kDimmedGlassMaterial || material == kShadeTileMaterial) &&
+    if (material == kLightFaceMaterial || material == kDarkFaceMaterial) {
+        return mLiquidGlassEffect != nullptr;
+    }
+    return mLiquidGlass && isClearMaterial(material) &&
             !(mCosGlassEffect != nullptr && cosGlassStyle());
 }
 
@@ -710,6 +718,9 @@ float BlurFilter::lensReach(const SkRRect& region, int32_t material) const {
     return glassLens(region, material, mLiquidGlass).shift;
 }
 
+// The brightest that a slab may get. Above white there is no limit.
+static constexpr float kNoCap = 2.0f;
+
 struct CosGlassLayers {
     SkV4 modes;
     SkV4 colors[4];
@@ -930,13 +941,17 @@ void BlurFilter::drawBlurRegion(SkCanvas* canvas, const SkRRect& effectRegion,
     const auto blurShader = blurredImage->makeShader(SkTileMode::kMirror, SkTileMode::kMirror,
                                                      linearSampling, &blurMatrix);
 
-    // The same glass otherwise, so everything below handles it as material 0. The ColorOS style
-    // is dark enough on its own.
+    const int32_t regionMaterial = material;
+    // Dimmed glass is the same glass otherwise, so everything below handles it as material 0.
+    // The ColorOS style is dark enough on its own.
     const bool dimmed = material == kDimmedGlassMaterial;
     const bool isShadeTile = material == kShadeTileMaterial;
-    if (dimmed || isShadeTile) material = 0;
+    const bool isLightFace = material == kLightFaceMaterial;
+    const bool isFace = isLightFace || material == kDarkFaceMaterial;
+    if (isClearMaterial(material)) material = 0;
 
-    if (material == 0 && mLiquidGlass && mCosGlassEffect != nullptr && cosGlassStyle()) {
+    if (material == 0 && !isFace && mLiquidGlass &&
+        mCosGlassEffect != nullptr && cosGlassStyle()) {
         material = effectRegion.isRect() ? 5 : 1;
     }
 
@@ -1007,8 +1022,11 @@ void BlurFilter::drawBlurRegion(SkCanvas* canvas, const SkRRect& effectRegion,
 
     // Liquid Glass: rounded regions become glass slabs; whole-window blurs, such as the shade's,
     // keep the colours behind them vivid instead of greying them out, as iOS's materials do.
-    if (mLiquidGlass && material >= 0 && (!effectRegion.isRect() || blurRadius >= mMaxCrossFadeRadius)) {
-        const bool slab = !effectRegion.isRect();
+    // A face is drawn on every display, or its content could not be read on the plain blur.
+    if ((mLiquidGlass || (isFace && mLiquidGlassEffect != nullptr)) && material >= 0 &&
+        (!effectRegion.isRect() || isTonedMaterial(regionMaterial) ||
+         blurRadius >= mMaxCrossFadeRadius)) {
+        const bool slab = !effectRegion.isRect() || isTonedMaterial(regionMaterial);
         const auto [rect, radius] = glassShape(effectRegion);
         const float shortSide = std::min(rect.width(), rect.height());
         // The curved rim is as deep as the corner, but never past the middle of the glass.
@@ -1039,11 +1057,26 @@ void BlurFilter::drawBlurRegion(SkCanvas* canvas, const SkRRect& effectRegion,
         // colourful than the backdrop.
         float saturation = tune("window_sat", 1.0f);
         float gain = tune("window_gain", 1.04f);
-        if (slab) {
+        float lift = slab ? tune("slab_lift", 0.0f) : tune("window_lift", 0.02f);
+        float cap = kNoCap;
+        if (slab && isLightFace) {
+            // Black behind the glass comes out as a middle grey, for dark content.
+            saturation = tune("light_sat", 1.2f);
+            lift = tune("light_black", 0.4f);
+            gain = tune("light_white", 1.03f) - lift;
+        } else if (slab && isFace) {
+            // White comes out as a grey, for white content. Larger glass has text and is darker.
+            const float side = shortSide / densityScale();
+            const float large = std::clamp((side - 64.0f) / 40.0f, 0.0f, 1.0f);
+            const float small = tune("dark_cap", 0.43f);
+            saturation = tune("dark_sat", 1.3f);
+            lift = tune("dark_black", 0.125f);
+            gain = tune("dark_white", 1.125f) - lift;
+            cap = small + (tune("dark_cap_large", 0.35f) - small) * large;
+        } else if (slab) {
             saturation = isShadeTile ? tune("shade_tile_sat", 1.76f) : tune("slab_sat", 1.1f);
             gain = isShadeTile ? tune("shade_tile_gain", 0.42f) : tune("slab_gain", 0.9f);
         }
-        float lift = slab ? tune("slab_lift", 0.0f) : tune("window_lift", 0.02f);
         glass.uniform("edgeClear") = tune("edge_clear", 0.08f);
         applyGlassTint(gain, lift);
         if (!slab) {
@@ -1062,6 +1095,7 @@ void BlurFilter::drawBlurRegion(SkCanvas* canvas, const SkRRect& effectRegion,
         glass.uniform("lift") = lift;
         glass.uniform("cap") = slab && dimmed ? SkV2{tune("slab_knee", 0.12f), tune("slab_cap", 0.26f)}
                                               : SkV2{0.0f, 0.0f};
+        glass.uniform("litCap") = cap;
         paint.setShader(glass.makeShader());
         if (slab) {
             paint.setAntiAlias(true);

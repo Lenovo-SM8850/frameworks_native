@@ -26,6 +26,11 @@
 namespace android {
 
 struct BlurRegion {
+    // BackgroundBlurDrawable.MATERIAL_FACE_LIGHT and MATERIAL_FACE_DARK: glass that carries its
+    // own tone right over an app or the wallpaper, for the theme of the content on it.
+    static constexpr int32_t kFaceLight = 15;
+    static constexpr int32_t kFaceDark = 16;
+
     uint32_t blurRadius;
     float cornerRadiusTLX;
     float cornerRadiusTLY;
@@ -43,6 +48,11 @@ struct BlurRegion {
     std::vector<uint8_t> pathData;
     int32_t material = 0;
 
+    bool isFace() const { return material == kFaceLight || material == kFaceDark; }
+
+    // A face where blur is off. Clients never send a region with no radius.
+    bool isFlatFace() const { return isFace() && blurRadius == 0; }
+
     inline bool operator==(const BlurRegion& other) const {
         return blurRadius == other.blurRadius && cornerRadiusTLX == other.cornerRadiusTLX &&
                 cornerRadiusTLY == other.cornerRadiusTLY &&
@@ -59,6 +69,21 @@ struct BlurRegion {
 
     inline bool operator!=(const BlurRegion& other) const { return !(*this == other); }
 };
+
+inline bool hasFace(const std::vector<BlurRegion>& regions) {
+    for (const BlurRegion& region : regions) {
+        if (region.isFace()) return true;
+    }
+    return false;
+}
+
+// Drops all regions but the faces, which stay as flat fills because their content relies on them.
+inline void flattenFaces(std::vector<BlurRegion>& regions) {
+    std::erase_if(regions, [](const BlurRegion& region) { return !region.isFace(); });
+    for (BlurRegion& region : regions) {
+        region.blurRadius = 0;
+    }
+}
 
 namespace {
 // A newline character followed by N*4 spaces.
@@ -111,7 +136,8 @@ struct hash<android::BlurRegion> {
                                     region.cornerRadiusTRY, region.cornerRadiusBLX,
                                     region.cornerRadiusBLY, region.cornerRadiusBRX,
                                     region.cornerRadiusBRY, region.alpha, region.left, region.top,
-                                    region.right, region.bottom, std::hash<std::string_view>{}(sv));
+                                    region.right, region.bottom, std::hash<std::string_view>{}(sv),
+                                    region.material);
     }
 };
 } // namespace std

@@ -1616,7 +1616,17 @@ std::vector<LayerFE::LayerSettings> Output::generateClientCompositionRequests(
     const Region viewportRegion(outputState.layerStackSpace.getContent());
     bool firstLayer = true;
 
+    // findLayerRequestingBackgroundComposition() leaves the layers under a blur to the HWC as soon
+    // as one layer is protected or has a sideband stream, also when that layer is above the blur.
+    // The blur then has nothing to sample.
     bool disableBlursWholesale = false;
+    if (outputState.usesDeviceComposition) {
+        for (auto* layer : getOutputLayersOrderedByZ()) {
+            const auto* layerFEState = layer->getLayerFE().getCompositionState();
+            disableBlursWholesale |= layerFEState->sidebandStream != nullptr ||
+                    layerFEState->hasProtectedContent.get();
+        }
+    }
     uint64_t previousOverrideBufferId = 0;
 
     for (auto* layer : getOutputLayersOrderedByZ()) {

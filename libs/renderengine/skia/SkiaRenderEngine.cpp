@@ -284,7 +284,7 @@ static inline bool hasShadeBackdropGlass(const android::renderengine::LayerSetti
 
 static inline bool hasBlurRegions(const android::renderengine::LayerSettings& layer) {
     for (const BlurRegion& region : layer.blurRegions) {
-        if (!isShadeBackdropMarker(region)) return true;
+        if (!isShadeBackdropMarker(region) && !region.isFlatFace()) return true;
     }
     return false;
 }
@@ -1664,7 +1664,8 @@ void SkiaRenderEngine::drawLayersInternal(
                     for (const auto& region : layer.blurRegions) {
                         if (region.blurRadius > 0 && !isShadeBackdropMarker(region) &&
                             mBlurFilter->glassSamplesInput(region.material) &&
-                            !getBlurRRect(region).isRect()) {
+                            (BlurFilter::isTonedMaterial(region.material) ||
+                             !getBlurRRect(region).isRect())) {
                             requiresCrossFadeWithBlurInput = true;
                         }
                     }
@@ -1828,11 +1829,9 @@ void SkiaRenderEngine::drawLayersInternal(
                     ftl::SmallMap<uint32_t, BlurRegionList, 2> regionsPerRadius;
                     for (const bool panel : {true, false}) {
                         for (const BlurRegion& region : layer.blurRegions) {
-                            // Dimmed glass and shade tiles are tiles, drawn over the panels like
-                            // material 0.
+                            // Clear glass is a tile, drawn over the panels like material 0.
                             const bool isPanel = region.material >= 5 &&
-                                    region.material != BlurFilter::kDimmedGlassMaterial &&
-                                    region.material != BlurFilter::kShadeTileMaterial;
+                                    !BlurFilter::isClearMaterial(region.material);
                             if (region.blurRadius > 0 && !isShadeBackdropMarker(region) &&
                                 isPanel == panel) {
                                 const auto& [entry, _] =
@@ -1942,6 +1941,18 @@ void SkiaRenderEngine::drawLayersInternal(
                     }
                 }
             }
+        }
+
+        for (const BlurRegion& region : layer.blurRegions) {
+            if (!region.isFlatFace()) continue;
+            SkAutoCanvasRestore acr(canvas, true);
+            canvas->clipRRect(roundRectClip.isEmpty() ? bounds : roundRectClip, true);
+            canvas->concat(getSkM44(layer.blurRegionTransform).asM33());
+            SkPaint paint;
+            paint.setAntiAlias(true);
+            paint.setColor(region.material == BlurRegion::kFaceLight ? 0xA6F2F2F2 : 0x8C1C1C1E);
+            paint.setAlphaf(paint.getAlphaf() * region.alpha);
+            canvas->drawRRect(getBlurRRect(region), paint);
         }
 
         bool enableAntiAlias =
