@@ -93,6 +93,8 @@ const SkString kEffectSource_LiquidGlassEffect(LENS_NORMAL_SKSL R"(
     uniform float2 dome;
     // The thin line at the very edge that bends outwards. x: width, y: reach, z: opacity.
     uniform float3 ray;
+    // How much further red is bent than green, and blue less.
+    uniform float dispersion;
     uniform float clarity;
     uniform float4 bounds;
     uniform float radius;
@@ -124,14 +126,26 @@ const SkString kEffectSource_LiquidGlassEffect(LENS_NORMAL_SKSL R"(
         float t = clamp(1.0 + d / band, 0.0, 1.0);
         // The edge is a quarter circle, which shows what lies further in, squeezed towards the rim.
         float u = 1.0 - clamp(-d / dome.x, 0.0, 1.0);
-        float2 src = xy - n * dome.y * (1.0 - sqrt(1.0 - u * u));
+        float2 bend = n * dome.y * (1.0 - sqrt(1.0 - u * u));
+        float2 src = xy - bend;
         // Frosted across the middle so what sits on the glass stays legible, clearer towards the
         // rim, where the bent picture of what's behind shows through.
         float clear = clarity + (1.0 - clarity) * edgeClear * t * t;
         half3 rgb = blurredInput.eval(src).rgb;
+        float2 split = bend * dispersion;
+        bool splits = dot(split, split) > 0.25;
+        if (splits) {
+            rgb.r = blurredInput.eval(src - split).r;
+            rgb.b = blurredInput.eval(src + split).b;
+        }
         // Most of a slab is its flat middle, where nothing of the sharp backdrop shows.
         if (clear > 0.002) {
-            rgb = mix(rgb, originalInput.eval(src).rgb, half(clear));
+            half3 sharp = originalInput.eval(src).rgb;
+            if (splits) {
+                sharp.r = originalInput.eval(src - split).r;
+                sharp.b = originalInput.eval(src + split).b;
+            }
+            rgb = mix(rgb, sharp, half(clear));
         }
         if (ray.z > 0.0 && -d < ray.x) {
             float v = 1.0 - clamp(-d / ray.x, 0.0, 1.0);
@@ -530,6 +544,15 @@ static float refractionStrength() {
     return std::max(tune("lens", amount * kRefractionPerPercent), 0.0f);
 }
 
+// How far the colours split along the bend, from the Liquid Glass Dispersion setting: 0-100% of the
+// widest split, 0 by default.
+static float dispersionStrength() {
+    static CachedProperty percent("persist.sys.synkaeon.liquid_glass_dispersion");
+    const std::string& value = percent.get();
+    const int amount = std::clamp(value.empty() ? 0 : std::atoi(value.c_str()), 0, 100);
+    return std::clamp(tune("dispersion", amount * 0.0015f), 0.0f, 0.5f);
+}
+
 // AeonLab's appearance sliders, in percent, set by the window manager.
 static int lookPercent(CachedProperty& prop, int fallback, int lo, int hi) {
     const std::string& value = prop.get();
@@ -704,7 +727,8 @@ static GlassLens glassLens(const SkRRect& region, int32_t material, bool liquidG
 // The curved edge of a glass slab in pixels, as the "dome" of LiquidGlassEffect. It grows with the
 // slab up to a limit, so small buttons bend as much for their size as cards do. The refraction
 // setting scales how far it looks, with the default as 1. A nearly clear slab, whose blur is
-// weaker than the crossfade radius, bends a little more. "clarity" is 1 for a clear one.
+// weaker than the crossfade radius, bends a little more. "clarity" is 1 for a clear one. The edge
+// never looks past the opposite one, as the blur need not reach out there.
 static SkV2 glassDome(const SkRRect& region, bool liquidGlass, float clarity) {
     if (!iosGlass(region, liquidGlass)) return {1.0f, 0.0f};
     const SkRect rect = glassShape(region).bounds;
@@ -713,8 +737,9 @@ static SkV2 glassDome(const SkRRect& region, bool liquidGlass, float clarity) {
     const float depth = 0.25f + 0.11f * clarity;
     const float amount = 0.5f + 0.15f * clarity;
     return {std::max(std::min(side * depth, tune("dome_band_dp", 20.0f) * dp), 1.0f),
-            std::min(side * amount, tune("dome_dp", 60.0f) * dp) * refractionStrength() /
-                    kDefaultRefraction};
+            std::min(std::min(side * amount, tune("dome_dp", 60.0f) * dp) * refractionStrength() /
+                             kDefaultRefraction,
+                     side / (1.0f + dispersionStrength()))};
 }
 
 static void setLensUniforms(SkRuntimeShaderBuilder& builder, const GlassLens& lens) {
@@ -1078,6 +1103,7 @@ void BlurFilter::drawBlurRegion(SkCanvas* canvas, const SkRRect& effectRegion,
         glass.uniform("radius") = radius;
         glass.uniform("band") = band;
         glass.uniform("dome") = glassDome(effectRegion, mLiquidGlass, clarity);
+        glass.uniform("dispersion") = dispersionStrength();
         glass.uniform("ray") = glassRay(effectRegion, regionMaterial, mLiquidGlass, clarity);
         glass.uniform("rim") = slab ? tune("rim", 0.0f) * glassHighlight() : 0.0f;
         // A whole window's backdrop, such as the shade's, gets iOS's vivid blur. The tiles on it
