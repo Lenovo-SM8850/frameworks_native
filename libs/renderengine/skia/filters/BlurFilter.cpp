@@ -172,8 +172,13 @@ const SkString kEffectSource_CosGlassEffect(LENS_SKSL R"(
     uniform half4 lift;
     uniform float4 bounds;
     uniform float radius;
-    uniform float edge[16];
-    uniform float glow[9];
+    // The lit line: solid and faded out depths in px, below and above; its strength there; and the
+    // parts of the way to the other side that it is full up to and gone from.
+    uniform float4 rimWidth;
+    uniform float2 rimAlpha;
+    uniform float4 rimFade;
+    // Strength, depth in px and height in px of the glow.
+    uniform float3 glow;
     uniform float axRim[20];
     uniform half4 axRimColor;
     uniform half4 axTint;
@@ -182,69 +187,37 @@ const SkString kEffectSource_CosGlassEffect(LENS_SKSL R"(
         float2 q = abs(p) - b + r;
         return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
     }
-    float getDis(float2 pos, float2 halfSize) {
-        float2 rect = abs(pos - halfSize);
-        return rect.x + rect.y;
+    // A ramp that is steeper towards 1 the larger k is, but still starts out soft.
+    float peaked(float x, float k) { return 0.5 * (x + pow(x, k)); }
+    // Light from below that spills into the glass over its lower edge. Bright glass gets less, and
+    // glass much taller than the light is deep gets none.
+    half3 innerGlow(float2 pos, float2 halfSize, float d, half3 color) {
+        float luma = dot(color, half3(0.2126, 0.7152, 0.0722));
+        float room = clamp(1.96 - 1.6 * luma, 0.0, 1.0);
+        float low = smoothstep(-glow.y, 0.0, pos.y + glow.z - 1.3 * halfSize.y);
+        float spill = low * smoothstep(-glow.y, 0.0, d);
+        return saturate(color + half(glow.x * room * room * peaked(spill, 8.0)));
     }
-    float random(float2 st) {
-        return fract(sin(dot(st, float2(12.9898, 78.233))) * 43758.5453);
-    }
-    float softLight(float s, float d) {
-        return s <= 0.5 ? d - (1.0 - 2.0 * s) * d * (1.0 - d) : d + (2.0 * s - 1.0) * (sqrt(d) - d);
-    }
-    half3 innerGlow(float2 xy, float2 pos, float2 halfSize, float corner, float d, half3 color) {
-        float gray = clamp((dot(float3(0.2126, 0.7152, 0.0722), color) - 0.6) * 1.6, 0.0, 1.0);
-        float2 fade = float2(glow[0], glow[1]) * (1.0 - gray) * (1.0 - gray);
-        if (fade.x < 1e-4 && fade.y < 1e-4) {
+    // The lit line along the edge, brightest at the middle of the bottom and of the top and gone
+    // at the sides. It brightens the color of the glass itself.
+    half3 rimLight(float2 pos, float2 halfSize, float d, half3 color) {
+        if (d < -max(rimWidth.y, rimWidth.w)) {
             return color;
         }
-        float fadeLine = -glow[2];
-        float2 halfFade = halfSize * float2(glow[5], glow[6]);
-        float fadeCorner = min(min(halfFade.x, halfFade.y), max(glow[2] * 1.2, corner));
-        float fadeSdf = rbox(pos - float2(glow[3], glow[4]), halfFade, fadeCorner);
-        float alpha = smoothstep(fadeLine, 0.0, fadeSdf) * smoothstep(fadeLine, 0.0, d);
-        if (glow[8] > 1e-4) {
-            alpha = pow(alpha, glow[7]) * glow[8] + (1.0 - glow[8]) * alpha;
-        }
-        alpha = alpha * (fade.x - fade.y) + fade.y;
-        float n = clamp((random(xy * 0.013) - 0.5) * 0.008 + 0.5, 0.0, 1.0);
-        alpha = clamp(softLight(n, alpha), 0.0, 1.0);
-        return saturate(mix(color, color + 1.0, alpha));
-    }
-    half3 rimLight(float2 pos, float2 halfSize, float d, half3 color, half3 raw) {
-        float2 lineNear = float2(edge[3], edge[4]);
-        float2 lineFar = float2(edge[5], edge[6]);
-        if (d < -max(lineNear.y, lineFar.y)) {
-            return color;
-        }
-        float distanceAll = (halfSize.x + halfSize.y) * 2.0;
-        float ratio = mod(edge[13] + halfSize.x / distanceAll * 0.5 + 0.5, 1.0);
-        float2 dirAbs = abs(normalize(pos));
-        float2 posN = min(float2(dirAbs.xy * halfSize.yx / max(float2(0.001), dirAbs.yx)), halfSize)
-                * sign(pos);
-        float flag = mix(-1.0, 1.0, step(ratio, 0.5)) * dot(float2(-halfSize.y, halfSize.x), posN);
-        float disPoint = distanceAll * min(ratio, 1.0 - ratio) * 2.0;
-        float disPos = getDis(posN, halfSize);
-        float near = mix(disPoint + disPos, abs(disPoint - disPos), step(0.0, flag));
-        near = min(2.0 * distanceAll - near, near);
-        float nearAlpha = edge[7] * smoothstep(edge[10] * distanceAll, edge[9] * distanceAll, near);
-        float farAlpha =
-                edge[8] * smoothstep(edge[12] * distanceAll, edge[11] * distanceAll, distanceAll - near);
-        float nearSdf = smoothstep(-lineNear.y, -lineNear.x, d);
-        float farSdf = smoothstep(-lineFar.y, -lineFar.x, d);
-        if (edge[15] > 1e-4) {
-            nearSdf = pow(nearSdf, edge[14]) * edge[15] + (1.0 - edge[15]) * nearSdf;
-            farSdf = pow(farSdf, edge[14]) * edge[15] + (1.0 - edge[15]) * farSdf;
-        }
-        float lineAlpha = clamp(nearAlpha * nearSdf + farAlpha * farSdf, 0.0, 1.0);
-        float gray = clamp(dot(float3(0.2126, 0.7152, 0.0722), raw) * 1.2, 0.0, 1.0);
-        float improve = (1.0 - gray) * (1.0 - gray);
-        improve = improve * improve * 0.1;
-        half3 lit = saturate(raw + improve);
-        half3 lineColor = half3(edge[0], edge[1], edge[2]);
-        lit = mix(2.0 * lit * lineColor, 1.0 - 2.0 * (1.0 - lit) * (1.0 - lineColor),
-                  step(lineColor, half3(0.5)));
-        return mix(color, saturate(lit), lineAlpha);
+        // Where the ray from the center through this pixel leaves the box, and how far that is
+        // from the middle of the bottom along the outline: 0 there, 1 at the middle of the top.
+        float2 away = max(abs(pos), float2(0.001));
+        float2 hit = away * min(halfSize.x / away.x, halfSize.y / away.y);
+        float nearer = 0.5 * (hit.x + halfSize.y - hit.y) / (halfSize.x + halfSize.y);
+        float along = pos.y > 0.0 ? nearer : 1.0 - nearer;
+        float bottom = rimAlpha.x * (1.0 - smoothstep(rimFade.x, rimFade.y, along)) *
+                peaked(smoothstep(-rimWidth.y, -rimWidth.x, d), 10.0);
+        float top = rimAlpha.y * (1.0 - smoothstep(rimFade.z, rimFade.w, 1.0 - along)) *
+                peaked(smoothstep(-rimWidth.w, -rimWidth.z, d), 10.0);
+        // Doubling leaves black as it is, so dark glass gets a little light on top.
+        float dark = 1.0 - min(1.2 * dot(color, half3(0.2126, 0.7152, 0.0722)), 1.0);
+        half3 lit = saturate(2.0 * color + half(0.2 * dark * dark * dark * dark));
+        return mix(color, lit, half(min(bottom + top, 1.0)));
     }
 
     half overlay(half s, half d) {
@@ -392,9 +365,9 @@ const SkString kEffectSource_CosGlassEffect(LENS_SKSL R"(
         half luma = dot(rgb, half3(0.2126, 0.7152, 0.0722));
         rgb = saturate(mix(half3(luma), rgb, lift.z));
         rgb = mix(rgb, axTint.rgb, axTint.a);
-        if (edge[7] + edge[8] > 0.0 || glow[0] > 0.0) {
-            rgb = innerGlow(xy, pos, halfSize, corner, d, rgb);
-            rgb = rimLight(pos, halfSize, d, rgb, col.rgb);
+        if (rimAlpha.x + rimAlpha.y + glow.x > 0.0) {
+            rgb = rimLight(pos, halfSize, d, rgb);
+            rgb = innerGlow(pos, halfSize, d, rgb);
         }
         if (axRim[0] > 0.0) {
             rgb = axRimLight(pos, halfSize, corner, d, rgb);
@@ -818,25 +791,31 @@ static const CosGlassLayers& cosGlassLayers(int32_t material) {
     }
 }
 
+// The lit line on the edge of the glass, along its bottom and its top: full up to "solid", then
+// fading out up to "end", in px. "fade" is the same along the edge, see rimLight.
 struct CosRimTemplate {
-    float nearWidth;
-    float farWidth;
-    float alphaNear;
-    float alphaFar;
-    float fade[4];
+    float bottomSolid;
+    float bottomEnd;
+    float topSolid;
+    float topEnd;
+    float alphaBottom;
+    float alphaTop;
+    SkV4 fade;
     float glowAlpha;
     float glowOffset;
 };
 
 static const CosRimTemplate& cosRimTemplate(int32_t material) {
-    static const CosRimTemplate inactiveDark{7, 4, 0.35f, 0.4f, {0.25f, 0.6f, 0.15f, 0.5f}, 0.07f,
-                                             25};
-    static const CosRimTemplate inactiveLight{7, 4, 0.25f, 0.6f, {0.25f, 0.6f, 0.15f, 0.5f},
-                                              0.15f, 36};
-    static const CosRimTemplate active{8, 2, 0.5f, 0.5f, {0.3f, 0.6f, 0.3f, 0.6f}, 0.15f, 36};
-    static const CosRimTemplate headsUp{7, 4, 0.4f, 0.4f, {0.2f, 0.5f, 0.2f, 0.5f}, 0.07f, 25};
-    static const CosRimTemplate lightHeadsUp{7, 4, 0.8f, 0.8f, {0.2f, 0.5f, 0.2f, 0.5f}, 0.15f,
-                                             36};
+    static const CosRimTemplate inactiveDark{2, 9, 2, 6, 0.35f, 0.4f,
+                                             {0.25f, 0.6f, 0.15f, 0.5f}, 0.07f, 25};
+    static const CosRimTemplate inactiveLight{2, 9, 2, 6, 0.25f, 0.6f,
+                                              {0.25f, 0.6f, 0.15f, 0.5f}, 0.15f, 36};
+    static const CosRimTemplate active{1, 9, 2, 3, 0.5f, 0.5f,
+                                       {0.3f, 0.6f, 0.3f, 0.6f}, 0.15f, 36};
+    static const CosRimTemplate headsUp{2, 8, 2, 6, 0.4f, 0.4f,
+                                        {0.2f, 0.5f, 0.2f, 0.5f}, 0.07f, 25};
+    static const CosRimTemplate lightHeadsUp{2, 8, 2, 6, 0.8f, 0.8f,
+                                             {0.2f, 0.5f, 0.2f, 0.5f}, 0.15f, 36};
     switch (material) {
         case 2:
         case 4:
@@ -851,22 +830,6 @@ static const CosRimTemplate& cosRimTemplate(int32_t material) {
         default:
             return inactiveDark;
     }
-}
-
-static float cosRimRatio(float w, float h, float radius) {
-    if (w <= 0 || h <= 0) return 0.5f;
-    const float shortSide = std::min(w, h);
-    const float corner = std::min(radius, shortSide / 2);
-    const float side = (w * h - shortSide * shortSide) / (2 * shortSide);
-    float pos = w >= h ? side + h / 2 : h / 2 - side;
-    // A circle skips the corner offset. Ease it in as the shape stretches instead of applying it
-    // whole a pixel off square, or a moving circle's flare jumps as its bounds round.
-    const float longSide = std::max(w, h);
-    const float stretch = radius >= shortSide / 2
-            ? std::clamp((longSide - shortSide) / (shortSide * 0.25f), 0.0f, 1.0f)
-            : 1.0f;
-    pos -= corner / 2 * stretch;
-    return pos * 0.5f / (w + h) + 0.5f;
 }
 
 static SkMatrix getShaderTransform(const SkCanvas* canvas, const SkRect& blurRect,
@@ -1000,8 +963,10 @@ void BlurFilter::drawBlurRegion(SkCanvas* canvas, const SkRRect& effectRegion,
         glass.uniform("lift") = lift;
         const float highlight = mLiquidGlass ? glassHighlight() : 1.0f;
         const auto [rect, corner] = glassShape(effectRegion);
-        float edge[16] = {};
-        float glow[9] = {};
+        SkV4 rimWidth{0, 0, 0, 0};
+        SkV2 rimAlpha{0, 0};
+        SkV4 rimFade{0, 1, 0, 1};
+        SkV3 glow{0, 1, 0};
         // The cards' materials take AeonLab's edge highlight and tint in place of
         // their own rim.
         const bool card = (material >= 1 && material <= 4) || (material >= 7 && material <= 10);
@@ -1014,23 +979,19 @@ void BlurFilter::drawBlurRegion(SkCanvas* canvas, const SkRRect& effectRegion,
             const CosRimTemplate& rim = cosRimTemplate(material);
             const float px = tune("cos_rim_px", 0.875f);
             const float strength = tune("cos_rim", 1.0f) * highlight;
-            const float edgeValues[16] = {1, 1, 1,
-                                          rim.nearWidth * px, rim.nearWidth * px * 2,
-                                          rim.farWidth * px, rim.farWidth * px * 2,
-                                          rim.alphaNear * strength, rim.alphaFar * strength,
-                                          rim.fade[0], rim.fade[1], rim.fade[2], rim.fade[3],
-                                          cosRimRatio(rect.width(), rect.height(), corner), 10,
-                                          0.5f};
-            std::copy(std::begin(edgeValues), std::end(edgeValues), edge);
-            const float glowValues[9] = {rim.glowAlpha * tune("cos_glow", 1.0f) * highlight, 0,
-                                         40 * px, 0,
-                                         rim.glowOffset * px, 1.3f, 1.3f, 20, 0.5f};
-            std::copy(std::begin(glowValues), std::end(glowValues), glow);
+            rimWidth = SkV4{rim.bottomSolid * px, rim.bottomEnd * px, rim.topSolid * px,
+                            rim.topEnd * px};
+            rimAlpha = SkV2{rim.alphaBottom * strength, rim.alphaTop * strength};
+            rimFade = rim.fade;
+            glow = SkV3{rim.glowAlpha * tune("cos_glow", 1.0f) * highlight, 40 * px,
+                        rim.glowOffset * px};
         }
         glass.uniform("bounds") = SkV4{rect.fLeft, rect.fTop, rect.fRight, rect.fBottom};
         glass.uniform("radius") = corner;
-        glass.uniform("edge").set(edge, 16);
-        glass.uniform("glow").set(glow, 9);
+        glass.uniform("rimWidth") = rimWidth;
+        glass.uniform("rimAlpha") = rimAlpha;
+        glass.uniform("rimFade") = rimFade;
+        glass.uniform("glow") = glow;
         setLensUniforms(glass, glassLens(effectRegion, material, mLiquidGlass));
         paint.setShader(glass.makeShader());
         paint.setAntiAlias(true);
