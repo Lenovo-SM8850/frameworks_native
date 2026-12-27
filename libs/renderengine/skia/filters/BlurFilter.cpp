@@ -484,7 +484,9 @@ void BlurFilter::setDisplay(const std::string& namePlusId) {
 }
 
 bool BlurFilter::glassSamplesInput(int32_t material) const {
-    return mLiquidGlass && (material == 0 || material == kDimmedGlassMaterial) && !(mCosGlassEffect != nullptr && cosGlassStyle());
+    return mLiquidGlass &&
+            (material == 0 || material == kDimmedGlassMaterial || material == kShadeTileMaterial) &&
+            !(mCosGlassEffect != nullptr && cosGlassStyle());
 }
 
 // The rim lens of a glass slab (see LENS_SKSL), in the region's own coordinates. A zero shift
@@ -931,7 +933,8 @@ void BlurFilter::drawBlurRegion(SkCanvas* canvas, const SkRRect& effectRegion,
     // The same glass otherwise, so everything below handles it as material 0. The ColorOS style
     // is dark enough on its own.
     const bool dimmed = material == kDimmedGlassMaterial;
-    if (dimmed) material = 0;
+    const bool isShadeTile = material == kShadeTileMaterial;
+    if (dimmed || isShadeTile) material = 0;
 
     if (material == 0 && mLiquidGlass && mCosGlassEffect != nullptr && cosGlassStyle()) {
         material = effectRegion.isRect() ? 5 : 1;
@@ -1030,9 +1033,16 @@ void BlurFilter::drawBlurRegion(SkCanvas* canvas, const SkRRect& effectRegion,
         glass.uniform("band") = band;
         glass.uniform("dome") = glassDome(effectRegion, mLiquidGlass);
         glass.uniform("rim") = slab ? tune("rim", 0.0f) * glassHighlight() : 0.0f;
-        // A whole window's backdrop, such as the shade's, keeps its colours.
-        float saturation = slab ? tune("slab_sat", 1.1f) : tune("window_sat", 1.0f);
-        float gain = slab ? tune("slab_gain", 0.9f) : tune("window_gain", 1.04f);
+        // A whole window's backdrop, such as the shade's, keeps its colours. The tiles on it show
+        // what is behind the window without the dim that the shade draws over its backdrop. They
+        // bring their own, or white labels would vanish on them over a bright app, and stay more
+        // colourful than the backdrop.
+        float saturation = tune("window_sat", 1.0f);
+        float gain = tune("window_gain", 1.04f);
+        if (slab) {
+            saturation = isShadeTile ? tune("shade_tile_sat", 1.76f) : tune("slab_sat", 1.1f);
+            gain = isShadeTile ? tune("shade_tile_gain", 0.42f) : tune("slab_gain", 0.9f);
+        }
         float lift = slab ? tune("slab_lift", 0.0f) : tune("window_lift", 0.02f);
         glass.uniform("edgeClear") = tune("edge_clear", 0.08f);
         applyGlassTint(gain, lift);
