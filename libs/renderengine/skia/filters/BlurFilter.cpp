@@ -91,6 +91,8 @@ const SkString kEffectSource_LiquidGlassEffect(LENS_NORMAL_SKSL R"(
     uniform shader originalInput;
     // x: how far in from the edge the glass is curved, y: how far the very edge looks inwards.
     uniform float2 dome;
+    // The thin line at the very edge that bends outwards. x: width, y: reach, z: opacity.
+    uniform float3 ray;
     uniform float clarity;
     uniform float4 bounds;
     uniform float radius;
@@ -130,6 +132,11 @@ const SkString kEffectSource_LiquidGlassEffect(LENS_NORMAL_SKSL R"(
         // Most of a slab is its flat middle, where nothing of the sharp backdrop shows.
         if (clear > 0.002) {
             rgb = mix(rgb, originalInput.eval(src).rgb, half(clear));
+        }
+        if (ray.z > 0.0 && -d < ray.x) {
+            float v = 1.0 - clamp(-d / ray.x, 0.0, 1.0);
+            float2 outside = xy + n * ray.y * (1.0 - sqrt(1.0 - v * v));
+            rgb = mix(rgb, blurredInput.eval(outside).rgb, half(ray.z));
         }
 
         half l = dot(rgb, half3(0.2126, 0.7152, 0.0722));
@@ -696,15 +703,17 @@ static GlassLens glassLens(const SkRRect& region, int32_t material, bool liquidG
 
 // The curved edge of a glass slab in pixels, as the "dome" of LiquidGlassEffect. It grows with the
 // slab up to a limit, so small buttons bend as much for their size as cards do. The refraction
-// setting scales how far it looks, with the default as 1. It only looks inwards, so the blurred
-// backdrop never has to reach past the slab for it.
-static SkV2 glassDome(const SkRRect& region, bool liquidGlass) {
+// setting scales how far it looks, with the default as 1. A nearly clear slab, whose blur is
+// weaker than the crossfade radius, bends a little more. "clarity" is 1 for a clear one.
+static SkV2 glassDome(const SkRRect& region, bool liquidGlass, float clarity) {
     if (!iosGlass(region, liquidGlass)) return {1.0f, 0.0f};
     const SkRect rect = glassShape(region).bounds;
     const float side = std::min(rect.width(), rect.height());
     const float dp = densityScale();
-    return {std::max(std::min(side * 0.25f, tune("dome_band_dp", 20.0f) * dp), 1.0f),
-            std::min(side * 0.5f, tune("dome_dp", 60.0f) * dp) * refractionStrength() /
+    const float depth = 0.25f + 0.11f * clarity;
+    const float amount = 0.5f + 0.15f * clarity;
+    return {std::max(std::min(side * depth, tune("dome_band_dp", 20.0f) * dp), 1.0f),
+            std::min(side * amount, tune("dome_dp", 60.0f) * dp) * refractionStrength() /
                     kDefaultRefraction};
 }
 
@@ -714,8 +723,22 @@ static void setLensUniforms(SkRuntimeShaderBuilder& builder, const GlassLens& le
     builder.uniform("lensRim") = SkV2{std::max(lens.rimWidth, 0.5f), lens.rimStrength};
 }
 
+// The outermost line of the edge, as the "ray" of LiquidGlassEffect. Clear glass has none, and the
+// tiles of the shade show one color there anyway.
+static SkV3 glassRay(const SkRRect& region, int32_t material, bool liquidGlass, float clarity) {
+    const bool hasRay = material == 0 || material == BlurFilter::kDimmedGlassMaterial ||
+            material == BlurFilter::kLightFaceMaterial || material == BlurFilter::kDarkFaceMaterial;
+    if (!hasRay || !iosGlass(region, liquidGlass) || refractionStrength() <= 0.0f) {
+        return {1.0f, 0.0f, 0.0f};
+    }
+    const float dp = densityScale();
+    return {std::max(tune("ray_dp", 1.0f) * dp, 1.0f), tune("ray_reach_dp", 16.0f) * dp,
+            std::clamp(tune("ray", 0.6f) * (1.0f - clarity), 0.0f, 1.0f)};
+}
+
 float BlurFilter::lensReach(const SkRRect& region, int32_t material) const {
-    return glassLens(region, material, mLiquidGlass).shift;
+    const SkV3 ray = glassRay(region, material, mLiquidGlass, 0.0f);
+    return std::max(glassLens(region, material, mLiquidGlass).shift, ray.z > 0.0f ? ray.y : 0.0f);
 }
 
 // The brightest that a slab may get. Above white there is no limit.
@@ -1045,11 +1068,17 @@ void BlurFilter::drawBlurRegion(SkCanvas* canvas, const SkRRect& effectRegion,
                         ? input->makeShader(SkTileMode::kMirror, SkTileMode::kMirror,
                                             linearSampling, inputMatrix)
                         : blurShader;
-        glass.uniform("clarity") = tune("clarity", 0.0f);
+        // Weak blur gives way to the sharp backdrop, as it does without glass, up to clear glass.
+        const float clarity = slab && blurRadius < mMaxCrossFadeRadius && mMaxCrossFadeRadius > 1.0f
+                ? 1.0f - std::max(static_cast<float>(blurRadius) - 1.0f, 0.0f) /
+                                (mMaxCrossFadeRadius - 1.0f)
+                : 0.0f;
+        glass.uniform("clarity") = std::max(tune("clarity", 0.0f), clarity);
         glass.uniform("bounds") = SkV4{rect.fLeft, rect.fTop, rect.fRight, rect.fBottom};
         glass.uniform("radius") = radius;
         glass.uniform("band") = band;
-        glass.uniform("dome") = glassDome(effectRegion, mLiquidGlass);
+        glass.uniform("dome") = glassDome(effectRegion, mLiquidGlass, clarity);
+        glass.uniform("ray") = glassRay(effectRegion, regionMaterial, mLiquidGlass, clarity);
         glass.uniform("rim") = slab ? tune("rim", 0.0f) * glassHighlight() : 0.0f;
         // A whole window's backdrop, such as the shade's, keeps its colours. The tiles on it show
         // what is behind the window without the dim that the shade draws over its backdrop. They
