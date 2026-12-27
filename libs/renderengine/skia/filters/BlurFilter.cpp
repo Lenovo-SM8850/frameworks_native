@@ -616,11 +616,48 @@ static bool iosGlass(const SkRRect& region, int32_t material, bool liquidGlass) 
     return material == 11 || material == 0 || material == BlurFilter::kDimmedGlassMaterial;
 }
 
+struct GlassShape {
+    SkRect bounds;
+    float radius;
+};
+
+// The whole slab that a region shows. A slab that is cut off at a side, such as one scrolled out of
+// its panel, has square or flattened corners there. Its curve goes on past the cut, so no rim runs
+// along it.
+static GlassShape glassShape(const SkRRect& region) {
+    const auto rounder = [&region](SkRRect::Corner a, SkRRect::Corner b) {
+        const SkVector first = region.radii(a), second = region.radii(b);
+        return second.fX > first.fX ? second : first;
+    };
+    const SkVector top = rounder(SkRRect::kUpperLeft_Corner, SkRRect::kUpperRight_Corner);
+    const SkVector bottom = rounder(SkRRect::kLowerLeft_Corner, SkRRect::kLowerRight_Corner);
+    const SkVector left = rounder(SkRRect::kUpperLeft_Corner, SkRRect::kLowerLeft_Corner);
+    const SkVector right = rounder(SkRRect::kUpperRight_Corner, SkRRect::kLowerRight_Corner);
+    GlassShape shape{region.rect(), top.fX};
+    const auto isCut = [](const SkVector& corner, const SkVector& other) {
+        return corner.fY < other.fY && (corner.fY <= 0.0f || corner.fY < corner.fX - 0.5f);
+    };
+    if (isCut(bottom, top)) {
+        shape.bounds.fBottom += top.fY - bottom.fY;
+    } else if (isCut(top, bottom)) {
+        shape.radius = bottom.fX;
+        shape.bounds.fTop -= bottom.fY - top.fY;
+    }
+    const auto isCutAside = [](const SkVector& corner, const SkVector& other) {
+        return corner.fX < other.fX && (corner.fX <= 0.0f || corner.fX < corner.fY - 0.5f);
+    };
+    if (isCutAside(left, right)) {
+        shape.bounds.fLeft -= right.fX - left.fX;
+    } else if (isCutAside(right, left)) {
+        shape.bounds.fRight += left.fX - right.fX;
+    }
+    return shape;
+}
+
 static GlassLens glassLens(const SkRRect& region, int32_t material, bool liquidGlass) {
     GlassLens lens;
     if (!iosGlass(region, material, liquidGlass)) return lens;
-    const SkRect& rect = region.rect();
-    const float corner = region.radii(SkRRect::kUpperLeft_Corner).fX;
+    const auto [rect, corner] = glassShape(region);
     const float half = std::min(rect.width(), rect.height()) * 0.5f;
     if (half < 1.0f) return lens;
     // The rim curves away over the corner's depth, never past the middle of the slab.
@@ -897,8 +934,7 @@ void BlurFilter::drawBlurRegion(SkCanvas* canvas, const SkRRect& effectRegion,
         if (mLiquidGlass) applyGlassTint(lift.x, lift.y);
         glass.uniform("lift") = lift;
         const float highlight = mLiquidGlass ? glassHighlight() : 1.0f;
-        const SkRect& rect = effectRegion.rect();
-        const float corner = effectRegion.radii(SkRRect::kUpperLeft_Corner).fX;
+        const auto [rect, corner] = glassShape(effectRegion);
         float edge[16] = {};
         float glow[9] = {};
         // The cards' materials take AeonLab's edge highlight and tint in place of
@@ -946,8 +982,7 @@ void BlurFilter::drawBlurRegion(SkCanvas* canvas, const SkRRect& effectRegion,
     // keep the colours behind them vivid instead of greying them out, as iOS's materials do.
     if (mLiquidGlass && material >= 0 && (!effectRegion.isRect() || blurRadius >= mMaxCrossFadeRadius)) {
         const bool slab = !effectRegion.isRect();
-        const SkRect& rect = effectRegion.rect();
-        const float radius = slab ? effectRegion.radii(SkRRect::kUpperLeft_Corner).fX : 0.0f;
+        const auto [rect, radius] = glassShape(effectRegion);
         const float shortSide = std::min(rect.width(), rect.height());
         // The curved rim is as deep as the corner, but never past the middle of the glass.
         const float band = slab
@@ -1001,7 +1036,7 @@ void BlurFilter::drawBlurRegion(SkCanvas* canvas, const SkRRect& effectRegion,
             if (blurAlpha == 1.0f) {
                 paint.setBlendMode(SkBlendMode::kSrc);
             }
-            canvas->drawRect(rect, paint);
+            canvas->drawRect(effectRegion.rect(), paint);
         }
         return;
     }
