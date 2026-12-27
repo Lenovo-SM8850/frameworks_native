@@ -191,7 +191,7 @@ std::optional<compositionengine::LayerFE::LayerSettings> LayerFE::prepareClientC
         case LayerFE::ClientCompositionTargetSettings::BlurSetting::Disabled:
         default:
             layerSettings.blurRegions = mSnapshot->blurRegions;
-            flattenFaces(layerSettings.blurRegions);
+            flattenTonedGlass(layerSettings.blurRegions);
             layerSettings.blurRegionTransform = mSnapshot->localTransformInverse.asMatrix4();
             break;
     }
