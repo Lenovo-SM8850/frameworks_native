@@ -823,7 +823,7 @@ TEST_F(FlattenerTest, flattenLayers_holePunchSingleLayer_bufferUpdateDropsStaleR
     // Render a single-layer CachedSet of layer 0 (hole punch exception).
     initializeOverrideBuffer(layers);
     mFlattener->flattenLayers(layers, getNonBufferHash(layers), mTime);
-    EXPECT_CALL(mRenderEngine, drawLayers(_, _, _, _))
+    EXPECT_CALL(mRenderEngine, drawLayers(_, _, _, _, _))
             .WillOnce(Return(ByMove(ftl::yield<FenceResult>(Fence::NO_FENCE))));
     mFlattener->renderCachedSets(mOutputState, std::nullopt, true);
 
@@ -833,7 +833,7 @@ TEST_F(FlattenerTest, flattenLayers_holePunchSingleLayer_bufferUpdateDropsStaleR
     EXPECT_NE(nullptr, overrideBuffer0);
 
     // Layer 0 gets a new buffer, so its cached render is stale.
-    EXPECT_CALL(mRenderEngine, drawLayers(_, _, _, _)).Times(0);
+    EXPECT_CALL(mRenderEngine, drawLayers(_, _, _, _, _)).Times(0);
     layerState0->resetFramesSinceBufferUpdate();
     initializeOverrideBuffer(layers);
     mFlattener->flattenLayers(layers, getNonBufferHash(layers), mTime);
