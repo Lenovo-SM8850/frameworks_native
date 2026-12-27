@@ -62,16 +62,19 @@ const SkString kEffectSource_BlurFilter_MixEffect(R"(
 // lens: x = rim depth, y = shift at the very edge, z = refractive index, w = the largest
 // tan(incident - refracted), which scales the shift to y. lensHeight: rim height / rim depth.
 // lensRim: x = width, y = strength of the light caught along the rim (dock material only).
-#define LENS_SKSL                                                                   \
-    "uniform float4 lens;\n"                                                       \
-    "uniform float lensHeight;\n"                                                  \
-    "uniform float2 lensRim;\n"                                                   \
+#define LENS_NORMAL_SKSL                                                           \
     "float2 lensNormal(float2 rel, float2 h, float r) {\n"                         \
     "    float2 q = abs(rel) - (h - r);\n"                                         \
     "    float2 n = (q.x > 0.0 && q.y > 0.0) ? normalize(q)\n"                     \
     "             : (q.x > q.y ? float2(1.0, 0.0) : float2(0.0, 1.0));\n"          \
     "    return n * float2(rel.x < 0.0 ? -1.0 : 1.0, rel.y < 0.0 ? -1.0 : 1.0);\n" \
-    "}\n"                                                                          \
+    "}\n"
+
+#define LENS_SKSL                                                                   \
+    "uniform float4 lens;\n"                                                       \
+    "uniform float lensHeight;\n"                                                  \
+    "uniform float2 lensRim;\n"                                                   \
+    LENS_NORMAL_SKSL                                                               \
     "float lensShift(float depth) {\n"                                             \
     "    float k = 1.0 - clamp(depth / lens.x, 0.0, 1.0);\n"                       \
     "    if (k <= 0.0 || lens.y <= 0.0) return 0.0;\n"                             \
@@ -83,9 +86,11 @@ const SkString kEffectSource_BlurFilter_MixEffect(R"(
     "}\n"
 
 // Synkaeon Liquid Glass: the rim refracts, the colours behind are lifted and the rim catches light
-const SkString kEffectSource_LiquidGlassEffect(LENS_SKSL R"(
+const SkString kEffectSource_LiquidGlassEffect(LENS_NORMAL_SKSL R"(
     uniform shader blurredInput;
     uniform shader originalInput;
+    // x: how far in from the edge the glass is curved, y: how far the very edge looks inwards.
+    uniform float2 dome;
     uniform float clarity;
     uniform float4 bounds;
     uniform float radius;
@@ -108,12 +113,15 @@ const SkString kEffectSource_LiquidGlassEffect(LENS_SKSL R"(
         float r = min(radius, min(h.x, h.y));
         float d = roundRect(xy, c, h, r);
         // The outward normal straight from the distance field's own terms, rather than by four
-        // more evaluations of it per pixel.
-        float2 n = lensNormal(xy - c, h, r);
+        // more evaluations of it per pixel. Its corners are wider than those of the outline, so
+        // that the bend turns gently from one side to the next.
+        float2 n = lensNormal(xy - c, h, min(r * 1.5, min(h.x, h.y)));
 
         // 0 across the flat middle, 1 at the very edge.
         float t = clamp(1.0 + d / band, 0.0, 1.0);
-        float2 src = xy + n * lensShift(-d);
+        // The edge is a quarter circle, which shows what lies further in, squeezed towards the rim.
+        float u = 1.0 - clamp(-d / dome.x, 0.0, 1.0);
+        float2 src = xy - n * dome.y * (1.0 - sqrt(1.0 - u * u));
         // Frosted across the middle so what sits on the glass stays legible, clearer towards the
         // rim, where the bent picture of what's behind shows through.
         float clear = clarity + (1.0 - clarity) * edgeClear * t * t;
@@ -493,11 +501,16 @@ struct GlassLens {
 
 // How far glass rims refract, from the Liquid Glass Refraction setting: 0-100% of the
 // strongest bend, 60% by default. debug.lg.sf.lens overrides it while tuning.
+static constexpr int kDefaultRefractionPercent = 60;
+static constexpr float kRefractionPerPercent = 0.015f;
+static constexpr float kDefaultRefraction = kDefaultRefractionPercent * kRefractionPerPercent;
+
 static float refractionStrength() {
     static CachedProperty percent("persist.sys.synkaeon.liquid_glass_refraction");
     const std::string& value = percent.get();
-    const int amount = std::clamp(value.empty() ? 60 : std::atoi(value.c_str()), 0, 100);
-    return std::max(tune("lens", amount * 0.015f), 0.0f);
+    const int amount = std::clamp(value.empty() ? kDefaultRefractionPercent
+                                                : std::atoi(value.c_str()), 0, 100);
+    return std::max(tune("lens", amount * kRefractionPerPercent), 0.0f);
 }
 
 // AeonLab's appearance sliders, in percent, set by the window manager.
@@ -609,10 +622,10 @@ static float densityScale() {
 }
 
 // In the iOS style, the dock's material (11) is glass like iPadOS's dock and Search field, and
-// so is every other rounded slab outside COS's own materials. ColorOS's glass is frosted only.
-static bool iosGlass(const SkRRect& region, int32_t material, bool liquidGlass) {
-    if (region.isRect() || !liquidGlass || cosGlassStyle()) return false;
-    return material == 11 || material == 0 || material == BlurFilter::kDimmedGlassMaterial;
+// so is every other rounded slab outside COS's own materials, see glassDome(). ColorOS's glass is
+// frosted only.
+static bool iosGlass(const SkRRect& region, bool liquidGlass) {
+    return !region.isRect() && liquidGlass && !cosGlassStyle();
 }
 
 struct GlassShape {
@@ -655,7 +668,7 @@ static GlassShape glassShape(const SkRRect& region) {
 
 static GlassLens glassLens(const SkRRect& region, int32_t material, bool liquidGlass) {
     GlassLens lens;
-    if (!iosGlass(region, material, liquidGlass)) return lens;
+    if (material != 11 || !iosGlass(region, liquidGlass)) return lens;
     const auto [rect, corner] = glassShape(region);
     const float half = std::min(rect.width(), rect.height()) * 0.5f;
     if (half < 1.0f) return lens;
@@ -666,11 +679,23 @@ static GlassLens glassLens(const SkRRect& region, int32_t material, bool liquidG
     lens.height = std::max(tune("lens_height", 1.0f), 0.01f);
     // At the very edge the surface stands upright: tan(90deg - critical angle).
     lens.scale = std::tan(static_cast<float>(M_PI_2) - std::asin(1.0f / lens.ior));
-    if (material == 11) {
-        lens.rimWidth = tune("lens_rim_dp", 1.5f) * densityScale();
-        lens.rimStrength = std::max(tune("lens_rim", 0.35f), 0.0f) * glassHighlight();
-    }
+    lens.rimWidth = tune("lens_rim_dp", 1.5f) * densityScale();
+    lens.rimStrength = std::max(tune("lens_rim", 0.35f), 0.0f) * glassHighlight();
     return lens;
+}
+
+// The curved edge of a glass slab in pixels, as the "dome" of LiquidGlassEffect. It grows with the
+// slab up to a limit, so small buttons bend as much for their size as cards do. The refraction
+// setting scales how far it looks, with the default as 1. It only looks inwards, so the blurred
+// backdrop never has to reach past the slab for it.
+static SkV2 glassDome(const SkRRect& region, bool liquidGlass) {
+    if (!iosGlass(region, liquidGlass)) return {1.0f, 0.0f};
+    const SkRect rect = glassShape(region).bounds;
+    const float side = std::min(rect.width(), rect.height());
+    const float dp = densityScale();
+    return {std::max(std::min(side * 0.25f, tune("dome_band_dp", 20.0f) * dp), 1.0f),
+            std::min(side * 0.5f, tune("dome_dp", 60.0f) * dp) * refractionStrength() /
+                    kDefaultRefraction};
 }
 
 static void setLensUniforms(SkRuntimeShaderBuilder& builder, const GlassLens& lens) {
@@ -1003,7 +1028,7 @@ void BlurFilter::drawBlurRegion(SkCanvas* canvas, const SkRRect& effectRegion,
         glass.uniform("bounds") = SkV4{rect.fLeft, rect.fTop, rect.fRight, rect.fBottom};
         glass.uniform("radius") = radius;
         glass.uniform("band") = band;
-        setLensUniforms(glass, glassLens(effectRegion, material, mLiquidGlass));
+        glass.uniform("dome") = glassDome(effectRegion, mLiquidGlass);
         glass.uniform("rim") = slab ? tune("rim", 0.0f) * glassHighlight() : 0.0f;
         // A whole window's backdrop, such as the shade's, keeps its colours.
         float saturation = slab ? tune("slab_sat", 1.1f) : tune("window_sat", 1.0f);
