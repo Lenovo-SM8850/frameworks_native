@@ -39,6 +39,8 @@ public:
     static constexpr float kInputScale = 0.25f;
     // Downsample scale factor used to improve performance
     static constexpr float kInverseInputScale = 1.0f / kInputScale;
+    // BackgroundBlurDrawable.MATERIAL_SHADE_TILE: glass on the dimmed backdrop of the shade.
+    static constexpr int32_t kShadeTileMaterial = 14;
 
     explicit BlurFilter(RuntimeEffectManager& effectManager, float maxCrossFadeRadius = 10.0f);
     virtual ~BlurFilter(){}
