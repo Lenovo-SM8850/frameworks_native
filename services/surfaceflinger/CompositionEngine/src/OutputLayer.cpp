@@ -649,7 +649,10 @@ void OutputLayer::updateCompositionState(
 
     // These are evaluated every frame as they can potentially change at any
     // time.
-    if (layerFEState->forceClientComposition || !profile.isDataspaceSupported(state.dataspace) ||
+    // Where blur is off, nothing else asks for the faces of a layer to be drawn.
+    const bool drawsFaces = !layerFEState->isOpaque && hasFace(layerFEState->blurRegions);
+    if (layerFEState->forceClientComposition || drawsFaces ||
+        !profile.isDataspaceSupported(state.dataspace) ||
         forceClientComposition || renderengine::dolbyVisionRequiresClientComposition(
                                           layerFEState->buffer, state.dataspace)) {
         state.forceClientComposition = true;

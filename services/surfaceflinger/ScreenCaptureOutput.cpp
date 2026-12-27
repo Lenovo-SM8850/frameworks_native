@@ -211,7 +211,7 @@ ScreenCaptureOutput::generateClientCompositionRequests(
     if (mDisableBlur) {
         for (auto& layer : clientCompositionLayers) {
             layer.backgroundBlurRadius = 0;
-            layer.blurRegions.clear();
+            flattenFaces(layer.blurRegions);
         }
     }
 

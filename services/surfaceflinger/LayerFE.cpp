@@ -190,6 +190,9 @@ std::optional<compositionengine::LayerFE::LayerSettings> LayerFE::prepareClientC
             break;
         case LayerFE::ClientCompositionTargetSettings::BlurSetting::Disabled:
         default:
+            layerSettings.blurRegions = mSnapshot->blurRegions;
+            flattenFaces(layerSettings.blurRegions);
+            layerSettings.blurRegionTransform = mSnapshot->localTransformInverse.asMatrix4();
             break;
     }
     layerSettings.stretchEffect = mSnapshot->stretchEffect;
