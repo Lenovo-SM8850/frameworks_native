@@ -343,7 +343,6 @@ const SkString kEffectSource_CosGlassEffect(LENS_SKSL R"(
             col = mix(col, overlay(c.rgb, col), c.a);
         } else if (mode == 5) {
             col = mix(col, luminosity(c.rgb, col), c.a);
-            col = mix(col, colorDodge(c.rgb, col), c.a);
         } else if (mode == 6) {
             // Neutral glass retains dark/saturated content instead of washing it with grey.
             half luminance = dot(col, half3(0.2126, 0.7152, 0.0722));
