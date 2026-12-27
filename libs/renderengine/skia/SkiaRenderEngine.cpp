@@ -284,7 +284,7 @@ static inline bool hasShadeBackdropGlass(const android::renderengine::LayerSetti
 
 static inline bool hasBlurRegions(const android::renderengine::LayerSettings& layer) {
     for (const BlurRegion& region : layer.blurRegions) {
-        if (!isShadeBackdropMarker(region) && !region.isFlatFace()) return true;
+        if (!isShadeBackdropMarker(region) && !region.isFlat()) return true;
     }
     return false;
 }
@@ -1822,23 +1822,22 @@ void SkiaRenderEngine::drawLayersInternal(
                     canvas->concat(getSkM44(layer.blurRegionTransform).asM33());
 
                     // Clustering regions by blur radius allows regions with a shared blur radius to
-                    // reuse the same result from generateTemporaryImage(...). The exact order does
-                    // not matter. Initial sizes for ftl stack-first collections were chosen
-                    // semi-arbitrarily.
+                    // reuse the same result from generateTemporaryImage(...). Panels are drawn in a
+                    // first pass and the glass on them in a second, so that no order of the radii
+                    // puts a panel on top of it. Initial sizes for ftl stack-first collections were
+                    // chosen semi-arbitrarily.
                     using BlurRegionList = ftl::SmallVector<BlurRegion, 4>;
-                    ftl::SmallMap<uint32_t, BlurRegionList, 2> regionsPerRadius;
-                    for (const bool panel : {true, false}) {
-                        for (const BlurRegion& region : layer.blurRegions) {
-                            // Clear glass is a tile, drawn over the panels like material 0.
-                            const bool isPanel = region.material >= 5 &&
-                                    !BlurFilter::isClearMaterial(region.material);
-                            if (region.blurRadius > 0 && !isShadeBackdropMarker(region) &&
-                                isPanel == panel) {
-                                const auto& [entry, _] =
-                                        regionsPerRadius.try_emplace(region.blurRadius,
-                                                                     BlurRegionList());
-                                entry->second.push_back(region);
-                            }
+                    ftl::SmallMap<uint32_t, BlurRegionList, 2> passes[2];
+                    for (const BlurRegion& region : layer.blurRegions) {
+                        // Clear glass is a tile, drawn over the panels like material 0.
+                        const bool isPanel = region.material >= 5 &&
+                                region.material != BlurFilter::kShadeCardMaterial &&
+                                !BlurFilter::isClearMaterial(region.material);
+                        if (region.blurRadius > 0 && !isShadeBackdropMarker(region)) {
+                            const auto& [entry, _] =
+                                    passes[isPanel ? 0 : 1].try_emplace(region.blurRadius,
+                                                                        BlurRegionList());
+                            entry->second.push_back(region);
                         }
                     }
 
@@ -1867,45 +1866,61 @@ void SkiaRenderEngine::drawLayersInternal(
                                 }
                             };
 
-                    // Reuse existing temporaryBlurredImage from background blur for any regions
-                    // with the same blur radius.
-                    if (temporaryBlurredImage != nullptr &&
-                        regionsPerRadius.contains(layer.backgroundBlurRadius)) {
-                        for (const BlurRegion& region :
-                             regionsPerRadius.get(layer.backgroundBlurRadius)->get()) {
-                            drawRegion(temporaryBlurredImage, blurRect, region);
-                        }
-                        regionsPerRadius.erase(layer.backgroundBlurRadius);
-                    }
+                    // The radius and rect of temporaryBlurredImage, which is only valid until the
+                    // next blur. It starts as the background's, if there is one.
+                    uint32_t blurredRadius = layer.backgroundBlurRadius;
+                    SkRect blurredRect = blurRect;
 
-                    // Draw remaining regions for each blur radius. Their blur only has to cover
-                    // the regions themselves, plus the blur radius around them so their edges
-                    // still see the content next to them. Blurring the whole layer instead costs
-                    // a full screen pass for every radius, e.g. for small Liquid Glass tiles over
-                    // a shade that blurs at a different radius. Glass that refracts sees
-                    // further out, as far as its rim reaches.
-                    for (const auto& [radius, regions] : regionsPerRadius) {
-                        SkRect regionsRect = SkRect::MakeEmpty();
-                        const float margin = canvas->getTotalMatrix().mapRadius(radius);
+                    // Draw the regions of one pass that share a blur radius. A new blur only has to
+                    // cover the regions of that radius in both passes, plus the blur radius around
+                    // them so their edges still see the content next to them. Blurring the whole
+                    // layer instead costs a full screen pass for every radius, e.g. for small
+                    // Liquid Glass tiles over a shade that blurs at a different radius. Glass that
+                    // refracts sees further out, as far as its rim reaches.
+                    const auto drawRadius = [&](uint32_t radius, const BlurRegionList& regions) {
+                        if (temporaryBlurredImage == nullptr || radius != blurredRadius) {
+                            SkRect regionsRect = SkRect::MakeEmpty();
+                            const float margin = canvas->getTotalMatrix().mapRadius(radius);
+                            for (const auto& pass : passes) {
+                                const auto sameRadius = pass.get(radius);
+                                if (!sameRadius) continue;
+                                for (const BlurRegion& region : sameRadius->get()) {
+                                    const SkRRect rrect = getBlurRRect(region);
+                                    SkRect rect = canvas->getTotalMatrix().mapRect(rrect.rect());
+                                    const float reach = canvas->getTotalMatrix().mapRadius(
+                                            mBlurFilter->lensReach(rrect, region.material));
+                                    const float outset = std::max(margin, reach);
+                                    rect.outset(outset, outset);
+                                    regionsRect.join(rect);
+                                }
+                            }
+                            SkRect regionsBlurRect = blurRect;
+                            if (!regionsBlurRect.intersect(regionsRect)) {
+                                return;
+                            }
+                            {
+                                SFTRACE_NAME("BlurRegion");
+                                temporaryBlurredImage =
+                                        generateBlurredImage(radius, regionsBlurRect);
+                            }
+                            blurredRadius = radius;
+                            blurredRect = regionsBlurRect;
+                        }
                         for (const BlurRegion& region : regions) {
-                            const SkRRect rrect = getBlurRRect(region);
-                            SkRect rect = canvas->getTotalMatrix().mapRect(rrect.rect());
-                            const float reach = canvas->getTotalMatrix().mapRadius(
-                                    mBlurFilter->lensReach(rrect, region.material));
-                            const float outset = std::max(margin, reach);
-                            rect.outset(outset, outset);
-                            regionsRect.join(rect);
+                            drawRegion(temporaryBlurredImage, blurredRect, region);
                         }
-                        SkRect regionsBlurRect = blurRect;
-                        if (!regionsBlurRect.intersect(regionsRect)) {
-                            continue;
+                    };
+
+                    for (const auto& pass : passes) {
+                        // Draw the radius at hand before another blur replaces its image.
+                        const uint32_t atHand = blurredRadius;
+                        if (pass.contains(atHand)) {
+                            drawRadius(atHand, pass.get(atHand)->get());
                         }
-                        {
-                            SFTRACE_NAME("BlurRegion");
-                            temporaryBlurredImage = generateBlurredImage(radius, regionsBlurRect);
-                        }
-                        for (const BlurRegion& region : regions) {
-                            drawRegion(temporaryBlurredImage, regionsBlurRect, region);
+                        for (const auto& [radius, regions] : pass) {
+                            if (radius != atHand) {
+                                drawRadius(radius, regions);
+                            }
                         }
                     }
                 }
@@ -1943,16 +1958,22 @@ void SkiaRenderEngine::drawLayersInternal(
             }
         }
 
-        for (const BlurRegion& region : layer.blurRegions) {
-            if (!region.isFlatFace()) continue;
-            SkAutoCanvasRestore acr(canvas, true);
-            canvas->clipRRect(roundRectClip.isEmpty() ? bounds : roundRectClip, true);
-            canvas->concat(getSkM44(layer.blurRegionTransform).asM33());
-            SkPaint paint;
-            paint.setAntiAlias(true);
-            paint.setColor(region.material == BlurRegion::kFaceLight ? 0xA6F2F2F2 : 0x8C1C1C1E);
-            paint.setAlphaf(paint.getAlphaf() * region.alpha);
-            canvas->drawRRect(getBlurRRect(region), paint);
+        // The panel of the shade is below the glass on it.
+        for (const bool panel : {true, false}) {
+            for (const BlurRegion& region : layer.blurRegions) {
+                if (!region.isFlat() || region.isPanel() != panel) continue;
+                SkAutoCanvasRestore acr(canvas, true);
+                canvas->clipRRect(roundRectClip.isEmpty() ? bounds : roundRectClip, true);
+                canvas->concat(getSkM44(layer.blurRegionTransform).asM33());
+                SkPaint paint;
+                paint.setAntiAlias(true);
+                paint.setColor(panel                                        ? 0xB3000000
+                                       : region.isOnPanel()                 ? 0x59666666
+                                       : region.material == BlurRegion::kFaceLight ? 0xA6F2F2F2
+                                                                            : 0x8C1C1C1E);
+                paint.setAlphaf(paint.getAlphaf() * region.alpha);
+                canvas->drawRRect(getBlurRRect(region), paint);
+            }
         }
 
         bool enableAntiAlias =

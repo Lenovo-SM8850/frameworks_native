@@ -50,8 +50,23 @@ struct BlurRegion {
 
     bool isFace() const { return material == kFaceLight || material == kFaceDark; }
 
-    // A face where blur is off. Clients never send a region with no radius.
-    bool isFlatFace() const { return isFace() && blurRadius == 0; }
+    // The panel that the ColorOS shade draws behind itself, in the dark and the light theme.
+    static constexpr int32_t kPanelDark = 5;
+    static constexpr int32_t kPanelLight = 6;
+
+    // SystemUI keeps the region of a panel at the lowest alpha while its glass is away.
+    bool isPanel() const {
+        return (material == kPanelDark || material == kPanelLight) && alpha >= 1.5f / 255.0f;
+    }
+
+    // Glass on a panel: tiles in either theme, and cards in the dark one.
+    bool isOnPanel() const { return material == 1 || material == 3 || material == 17; }
+
+    // Content relies on the tone of this glass, so it is a flat fill where blur is off.
+    bool isToned() const { return isFace() || isPanel() || isOnPanel(); }
+
+    // Such a fill. Clients never send a region with no radius.
+    bool isFlat() const { return isToned() && blurRadius == 0; }
 
     inline bool operator==(const BlurRegion& other) const {
         return blurRadius == other.blurRadius && cornerRadiusTLX == other.cornerRadiusTLX &&
@@ -70,16 +85,16 @@ struct BlurRegion {
     inline bool operator!=(const BlurRegion& other) const { return !(*this == other); }
 };
 
-inline bool hasFace(const std::vector<BlurRegion>& regions) {
+inline bool hasTonedGlass(const std::vector<BlurRegion>& regions) {
     for (const BlurRegion& region : regions) {
-        if (region.isFace()) return true;
+        if (region.isToned()) return true;
     }
     return false;
 }
 
-// Drops all regions but the faces, which stay as flat fills because their content relies on them.
-inline void flattenFaces(std::vector<BlurRegion>& regions) {
-    std::erase_if(regions, [](const BlurRegion& region) { return !region.isFace(); });
+// Drops all regions but toned glass, which stays as flat fills because its content relies on it.
+inline void flattenTonedGlass(std::vector<BlurRegion>& regions) {
+    std::erase_if(regions, [](const BlurRegion& region) { return !region.isToned(); });
     for (BlurRegion& region : regions) {
         region.blurRadius = 0;
     }

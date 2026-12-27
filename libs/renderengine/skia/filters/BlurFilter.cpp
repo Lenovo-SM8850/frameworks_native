@@ -751,6 +751,10 @@ static const CosGlassLayers& cosGlassLayers(int32_t material) {
     static const CosGlassLayers lightCard{SkV4{5, 3, 0, 0},
                                           {argb(0x19404040), argb(0x4D737373), argb(0),
                                            argb(0)}};
+    // A card shows the backdrop of the panel around it, so it brings the layers of the panel.
+    static const CosGlassLayers shadeCard{SkV4{5, 2, 5, 3},
+                                          {argb(0xA6000000), argb(0x33999999), argb(0x59404040),
+                                           argb(0x66737373)}};
     static const CosGlassLayers headsUp{SkV4{5, 3, 0, 0},
                                         {argb(0x8C595959), argb(0xFF333333), argb(0), argb(0)}};
     static const CosGlassLayers lightHeadsUp{SkV4{5, 3, 0, 0},
@@ -764,6 +768,8 @@ static const CosGlassLayers& cosGlassLayers(int32_t material) {
     static const CosGlassLayers bouncer{SkV4{5, 2, 0, 0},
                                         {argb(0x73262626), argb(0x66A6A6A6), argb(0), argb(0)}};
     switch (material) {
+        case BlurFilter::kShadeCardMaterial:
+            return shadeCard;
         case 12:
             return bouncer;
         case 11:
@@ -969,7 +975,8 @@ void BlurFilter::drawBlurRegion(SkCanvas* canvas, const SkRRect& effectRegion,
         SkV3 glow{0, 1, 0};
         // The cards' materials take AeonLab's edge highlight and tint in place of
         // their own rim.
-        const bool card = (material >= 1 && material <= 4) || (material >= 7 && material <= 10);
+        const bool card = (material >= 1 && material <= 4) || (material >= 7 && material <= 10) ||
+                material == kShadeCardMaterial;
         const AxRim& ax = axRim();
         static const float kNoRim[20] = {};
         glass.uniform("axRim").set(card && ax.on ? ax.u : kNoRim, 20);
