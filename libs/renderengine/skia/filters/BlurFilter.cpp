@@ -95,7 +95,8 @@ const SkString kEffectSource_LiquidGlassEffect(LENS_NORMAL_SKSL R"(
     uniform float3 ray;
     uniform float clarity;
     uniform float4 bounds;
-    uniform float radius;
+    // The radius of the corners at the top and at the bottom.
+    uniform float2 radius;
     uniform float band;
     uniform float rim;
     uniform float saturation;
@@ -113,7 +114,7 @@ const SkString kEffectSource_LiquidGlassEffect(LENS_NORMAL_SKSL R"(
     half4 main(float2 xy) {
         float2 c = (bounds.xy + bounds.zw) * 0.5;
         float2 h = (bounds.zw - bounds.xy) * 0.5;
-        float r = min(radius, min(h.x, h.y));
+        float r = min(xy.y < c.y ? radius.x : radius.y, min(h.x, h.y));
         float d = roundRect(xy, c, h, r);
         // The outward normal straight from the distance field's own terms, rather than by four
         // more evaluations of it per pixel. Its corners are wider than those of the outline, so
@@ -171,7 +172,8 @@ const SkString kEffectSource_CosGlassEffect(LENS_SKSL R"(
     uniform half4 color3;
     uniform half4 lift;
     uniform float4 bounds;
-    uniform float radius;
+    // The radius of the corners at the top and at the bottom.
+    uniform float2 radius;
     // The lit line: solid and faded out depths in px, below and above; its strength there; and the
     // parts of the way to the other side that it is full up to and gone from.
     uniform float4 rimWidth;
@@ -347,7 +349,7 @@ const SkString kEffectSource_CosGlassEffect(LENS_SKSL R"(
     half4 main(float2 xy) {
         float2 halfSize = (bounds.zw - bounds.xy) * 0.5;
         float2 pos = xy - (bounds.xy + halfSize);
-        float corner = min(radius, min(halfSize.x, halfSize.y));
+        float corner = min(pos.y < 0.0 ? radius.x : radius.y, min(halfSize.x, halfSize.y));
         float d = rbox(pos, halfSize, corner);
         float2 src = xy;
         float2 n = float2(0.0);
@@ -620,7 +622,10 @@ static bool iosGlass(const SkRRect& region, bool liquidGlass) {
 
 struct GlassShape {
     SkRect bounds;
-    float radius;
+    // x: of the corners at the top, y: at the bottom. Cards in a stack have both kinds.
+    SkV2 radius;
+
+    float maxRadius() const { return std::max(radius.x, radius.y); }
 };
 
 // The whole slab that a region shows. A slab that is cut off at a side, such as one scrolled out of
@@ -635,23 +640,28 @@ static GlassShape glassShape(const SkRRect& region) {
     const SkVector bottom = rounder(SkRRect::kLowerLeft_Corner, SkRRect::kLowerRight_Corner);
     const SkVector left = rounder(SkRRect::kUpperLeft_Corner, SkRRect::kLowerLeft_Corner);
     const SkVector right = rounder(SkRRect::kUpperRight_Corner, SkRRect::kLowerRight_Corner);
-    GlassShape shape{region.rect(), top.fX};
+    // What a cut leaves of a corner still has the radius on its longer side.
+    GlassShape shape{region.rect(), {std::max(top.fX, top.fY), std::max(bottom.fX, bottom.fY)}};
     const auto isCut = [](const SkVector& corner, const SkVector& other) {
-        return corner.fY < other.fY && (corner.fY <= 0.0f || corner.fY < corner.fX - 0.5f);
+        return corner.fY <= 0.0f ? other.fY > 0.0f : corner.fY < corner.fX - 0.5f;
     };
+    // A square corner is taken to be like the one at the other end.
     if (isCut(bottom, top)) {
-        shape.bounds.fBottom += top.fY - bottom.fY;
-    } else if (isCut(top, bottom)) {
-        shape.radius = bottom.fX;
-        shape.bounds.fTop -= bottom.fY - top.fY;
+        if (bottom.fY <= 0.0f) shape.radius.y = shape.radius.x;
+        shape.bounds.fBottom += shape.radius.y - bottom.fY;
+    }
+    if (isCut(top, bottom)) {
+        if (top.fY <= 0.0f) shape.radius.x = shape.radius.y;
+        shape.bounds.fTop -= shape.radius.x - top.fY;
     }
     const auto isCutAside = [](const SkVector& corner, const SkVector& other) {
-        return corner.fX < other.fX && (corner.fX <= 0.0f || corner.fX < corner.fY - 0.5f);
+        return corner.fX <= 0.0f ? other.fX > 0.0f : corner.fX < corner.fY - 0.5f;
     };
     if (isCutAside(left, right)) {
-        shape.bounds.fLeft -= right.fX - left.fX;
-    } else if (isCutAside(right, left)) {
-        shape.bounds.fRight += left.fX - right.fX;
+        shape.bounds.fLeft -= left.fX <= 0.0f ? right.fY : left.fY - left.fX;
+    }
+    if (isCutAside(right, left)) {
+        shape.bounds.fRight += right.fX <= 0.0f ? left.fY : right.fY - right.fX;
     }
     return shape;
 }
@@ -659,11 +669,13 @@ static GlassShape glassShape(const SkRRect& region) {
 static GlassLens glassLens(const SkRRect& region, int32_t material, bool liquidGlass) {
     GlassLens lens;
     if (material != 11 || !iosGlass(region, liquidGlass)) return lens;
-    const auto [rect, corner] = glassShape(region);
+    const GlassShape shape = glassShape(region);
+    const SkRect& rect = shape.bounds;
     const float half = std::min(rect.width(), rect.height()) * 0.5f;
     if (half < 1.0f) return lens;
     // The rim curves away over the corner's depth, never past the middle of the slab.
-    lens.depth = std::clamp(corner * tune("lens_band", 1.0f), std::min(6.0f, half), half);
+    lens.depth =
+            std::clamp(shape.maxRadius() * tune("lens_band", 1.0f), std::min(6.0f, half), half);
     lens.shift = lens.depth * refractionStrength();
     lens.ior = std::max(tune("lens_ior", 1.5f), 1.01f);
     lens.height = std::max(tune("lens_height", 1.0f), 0.01f);
@@ -968,7 +980,7 @@ void BlurFilter::drawBlurRegion(SkCanvas* canvas, const SkRRect& effectRegion,
         if (mLiquidGlass) applyGlassTint(lift.x, lift.y);
         glass.uniform("lift") = lift;
         const float highlight = mLiquidGlass ? glassHighlight() : 1.0f;
-        const auto [rect, corner] = glassShape(effectRegion);
+        const auto [rect, corners] = glassShape(effectRegion);
         SkV4 rimWidth{0, 0, 0, 0};
         SkV2 rimAlpha{0, 0};
         SkV4 rimFade{0, 1, 0, 1};
@@ -994,7 +1006,7 @@ void BlurFilter::drawBlurRegion(SkCanvas* canvas, const SkRRect& effectRegion,
                         rim.glowOffset * px};
         }
         glass.uniform("bounds") = SkV4{rect.fLeft, rect.fTop, rect.fRight, rect.fBottom};
-        glass.uniform("radius") = corner;
+        glass.uniform("radius") = corners;
         glass.uniform("rimWidth") = rimWidth;
         glass.uniform("rimAlpha") = rimAlpha;
         glass.uniform("rimFade") = rimFade;
@@ -1018,12 +1030,14 @@ void BlurFilter::drawBlurRegion(SkCanvas* canvas, const SkRRect& effectRegion,
         (!effectRegion.isRect() || isTonedMaterial(regionMaterial) ||
          blurRadius >= mMaxCrossFadeRadius)) {
         const bool slab = !effectRegion.isRect() || isTonedMaterial(regionMaterial);
-        const auto [rect, radius] = glassShape(effectRegion);
+        const GlassShape shape = glassShape(effectRegion);
+        const SkRect& rect = shape.bounds;
         const float shortSide = std::min(rect.width(), rect.height());
         // The curved rim is as deep as the corner, but never past the middle of the glass.
         const float band = slab
                 ? std::max(1.0f,
-                           std::min(std::max(radius * tune("band", 0.6f), 6.0f), shortSide * 0.5f))
+                           std::min(std::max(shape.maxRadius() * tune("band", 0.6f), 6.0f),
+                                    shortSide * 0.5f))
                 : 1.0f;
         SkRuntimeShaderBuilder glass(mLiquidGlassEffect);
         glass.child("blurredInput") = blurShader;
@@ -1043,7 +1057,7 @@ void BlurFilter::drawBlurRegion(SkCanvas* canvas, const SkRRect& effectRegion,
                 : 0.0f;
         glass.uniform("clarity") = std::max(tune("clarity", 0.0f), clarity);
         glass.uniform("bounds") = SkV4{rect.fLeft, rect.fTop, rect.fRight, rect.fBottom};
-        glass.uniform("radius") = radius;
+        glass.uniform("radius") = shape.radius;
         glass.uniform("band") = band;
         glass.uniform("dome") = glassDome(effectRegion, mLiquidGlass, clarity);
         glass.uniform("ray") = glassRay(effectRegion, regionMaterial, mLiquidGlass, clarity);
