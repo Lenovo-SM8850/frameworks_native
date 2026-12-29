@@ -303,10 +303,14 @@ static std::optional<std::filesystem::path> getSysfsRootForEvdevDevicePath(const
 /**
  * Returns the list of files under a specified path.
  */
-static std::vector<std::filesystem::path> allFilesInPath(const std::filesystem::path& path) {
+static std::vector<std::filesystem::path> allFilesInPath(const std::filesystem::path& path,
+                                                         bool optional = false) {
     std::vector<std::filesystem::path> nodes;
     std::error_code errorCode;
     auto iter = std::filesystem::directory_iterator(path, errorCode);
+    if (optional && errorCode == std::errc::no_such_file_or_directory) {
+        return nodes;
+    }
     if (errorCode) {
         LOG(ERROR) << "Could not open directory " << path << ": " << errorCode.message();
         return nodes;
@@ -333,7 +337,7 @@ static std::vector<std::filesystem::path> findSysfsNodes(const std::filesystem::
                   [](char& c) { c = std::tolower(static_cast<unsigned char>(c)); });
     std::vector<std::filesystem::path> nodes;
     for (auto path = sysfsRoot; path != "/" && nodes.empty(); path = path.parent_path()) {
-        nodes = allFilesInPath(path / nodeStr);
+        nodes = allFilesInPath(path / nodeStr, true);
     }
     return nodes;
 }
