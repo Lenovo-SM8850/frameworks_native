@@ -262,29 +262,16 @@ static inline std::pair<SkRRect, SkRRect> getBoundsAndClip(
     return {SkRRect::MakeRect(bounds), clip};
 }
 
-// The glass the ColorOS shade draws behind itself over its whole window: the panel materials (5
-// and 6) and the bouncer's (12). It carries the shade's tint, and SystemUI keeps its region for
-// as long as that shade is up, down to the lowest alpha a region can have while the glass is away.
-static inline bool isShadeBackdropGlass(const BlurRegion& region) {
-    return region.material == 5 || region.material == 6 || region.material == 12;
-}
-
-// Such a region while its glass is away. It only tells that the shade draws its own glass, so
-// it is neither blurred nor drawn.
-static inline bool isShadeBackdropMarker(const BlurRegion& region) {
-    return isShadeBackdropGlass(region) && region.alpha < 1.5f / 255.0f;
-}
-
 static inline bool hasShadeBackdropGlass(const android::renderengine::LayerSettings& layer) {
     for (const BlurRegion& region : layer.blurRegions) {
-        if (isShadeBackdropGlass(region)) return true;
+        if (region.isShadeBackdrop()) return true;
     }
     return false;
 }
 
 static inline bool hasBlurRegions(const android::renderengine::LayerSettings& layer) {
     for (const BlurRegion& region : layer.blurRegions) {
-        if (!isShadeBackdropMarker(region) && !region.isFlat()) return true;
+        if (!region.isShadeBackdropMarker() && !region.isFlat()) return true;
     }
     return false;
 }
@@ -1260,7 +1247,7 @@ void SkiaRenderEngine::drawLayersInternal(
                 requiresCompositionLayer = true;
             }
             for (auto region : layer.blurRegions) {
-                if (!isShadeBackdropMarker(region) &&
+                if (!region.isShadeBackdropMarker() &&
                     region.blurRadius < mBlurFilter->getMaxCrossFadeRadius()) {
                     requiresCompositionLayer = true;
                 }
@@ -1434,7 +1421,7 @@ void SkiaRenderEngine::drawLayersInternal(
                     }
                     for (size_t k = 0; k < checkLayer.blurRegions.size(); ++k) {
                         if (checkLayer.blurRegions[k].blurRadius > 0 &&
-                            !isShadeBackdropMarker(checkLayer.blurRegions[k])) {
+                            !checkLayer.blurRegions[k].isShadeBackdropMarker()) {
                             BlurSwapChainKey swapChainKey(display.namePlusId,
                                                           checkLayer.uniqueLayerId,
                                                           static_cast<int32_t>(k));
@@ -1647,7 +1634,7 @@ void SkiaRenderEngine::drawLayersInternal(
                             requiresCrossFadeWithBlurInput = true;
                         }
                         for (auto region : layer.blurRegions) {
-                            if (!isShadeBackdropMarker(region) &&
+                            if (!region.isShadeBackdropMarker() &&
                                 region.blurRadius < mBlurFilter->getMaxCrossFadeRadius()) {
                                 requiresCrossFadeWithBlurInput = true;
                             }
@@ -1662,7 +1649,7 @@ void SkiaRenderEngine::drawLayersInternal(
                     }
                     // Glass slabs sample the unblurred input whatever their blur radius is.
                     for (const auto& region : layer.blurRegions) {
-                        if (region.blurRadius > 0 && !isShadeBackdropMarker(region) &&
+                        if (region.blurRadius > 0 && !region.isShadeBackdropMarker() &&
                             mBlurFilter->glassSamplesInput(region.material) &&
                             (BlurFilter::isTonedMaterial(region.material) ||
                              !getBlurRRect(region).isRect())) {
@@ -1833,7 +1820,7 @@ void SkiaRenderEngine::drawLayersInternal(
                         const bool isPanel = region.material >= 5 &&
                                 region.material != BlurFilter::kShadeCardMaterial &&
                                 !BlurFilter::isClearMaterial(region.material);
-                        if (region.blurRadius > 0 && !isShadeBackdropMarker(region)) {
+                        if (region.blurRadius > 0 && !region.isShadeBackdropMarker()) {
                             const auto& [entry, _] =
                                     passes[isPanel ? 0 : 1].try_emplace(region.blurRadius,
                                                                         BlurRegionList());

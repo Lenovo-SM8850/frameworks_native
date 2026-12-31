@@ -1029,8 +1029,8 @@ compositionengine::OutputLayer* Output::findLayerRequestingBackgroundComposition
         if (compState->isOpaque) {
             continue;
         }
-        if (compState->backgroundBlurRadius.get() > 0 || compState->blurRegions.size() > 0 ||
-            compState->isTextureSamplingBehind) {
+        if (compState->backgroundBlurRadius.get() > 0 ||
+            hasVisibleBlurRegion(compState->blurRegions) || compState->isTextureSamplingBehind) {
             layerRequestingBgComposition = layer;
         }
 

@@ -54,7 +54,18 @@ struct BlurRegion {
     static constexpr int32_t kPanelDark = 5;
     static constexpr int32_t kPanelLight = 6;
 
-    // SystemUI keeps the region of a panel at the lowest alpha while its glass is away.
+    // The glass that the ColorOS bouncer draws behind itself.
+    static constexpr int32_t kBouncer = 12;
+
+    // Glass that the ColorOS shade draws behind itself over its whole window.
+    bool isShadeBackdrop() const {
+        return material == kPanelDark || material == kPanelLight || material == kBouncer;
+    }
+
+    // SystemUI keeps the region of such glass at the lowest alpha while the glass is away. It only
+    // tells that the shade draws its own glass, so it is neither blurred nor drawn.
+    bool isShadeBackdropMarker() const { return isShadeBackdrop() && alpha < 1.5f / 255.0f; }
+
     bool isPanel() const {
         return (material == kPanelDark || material == kPanelLight) && alpha >= 1.5f / 255.0f;
     }
@@ -84,6 +95,14 @@ struct BlurRegion {
 
     inline bool operator!=(const BlurRegion& other) const { return !(*this == other); }
 };
+
+// Whether any of the regions is drawn. A marker alone needs nothing of what is behind it.
+inline bool hasVisibleBlurRegion(const std::vector<BlurRegion>& regions) {
+    for (const BlurRegion& region : regions) {
+        if (!region.isShadeBackdropMarker()) return true;
+    }
+    return false;
+}
 
 inline bool hasTonedGlass(const std::vector<BlurRegion>& regions) {
     for (const BlurRegion& region : regions) {
