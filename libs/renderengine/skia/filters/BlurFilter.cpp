@@ -960,12 +960,24 @@ void BlurFilter::drawBlurRegion(SkCanvas* canvas, const SkRRect& effectRegion,
         glass.uniform("band") = band;
         setLensUniforms(glass, glassLens(effectRegion, material, mLiquidGlass));
         glass.uniform("rim") = slab ? tune("rim", 0.0f) * glassHighlight() : 0.0f;
-        // A whole window's backdrop, such as the shade's, gets iOS's vivid blur.
-        glass.uniform("saturation") = slab ? tune("slab_sat", 1.1f) : tune("window_sat", 0.5f);
+        // A whole window's backdrop, such as the shade's, keeps its colours.
+        float saturation = slab ? tune("slab_sat", 1.1f) : tune("window_sat", 1.0f);
         float gain = slab ? tune("slab_gain", 0.9f) : tune("window_gain", 1.04f);
         float lift = slab ? tune("slab_lift", 0.0f) : tune("window_lift", 0.02f);
         glass.uniform("edgeClear") = tune("edge_clear", 0.08f);
         applyGlassTint(gain, lift);
+        if (!slab) {
+            // Smaller radii draw a plain blur. Start from that look and ease into the glass as
+            // the blur grows, so the whole screen doesn't change colour in a single frame.
+            const float ramp =
+                    std::clamp((static_cast<float>(blurRadius) - mMaxCrossFadeRadius) /
+                                       std::max(tune("window_ramp", 30.0f), 1.0f),
+                               0.0f, 1.0f);
+            saturation = 1.0f + (saturation - 1.0f) * ramp;
+            gain = 1.0f + (gain - 1.0f) * ramp;
+            lift *= ramp;
+        }
+        glass.uniform("saturation") = saturation;
         glass.uniform("gain") = gain;
         glass.uniform("lift") = lift;
         glass.uniform("cap") = slab && dimmed ? SkV2{tune("slab_knee", 0.12f), tune("slab_cap", 0.26f)}
