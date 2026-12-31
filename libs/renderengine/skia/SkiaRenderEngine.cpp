@@ -1816,10 +1816,10 @@ void SkiaRenderEngine::drawLayersInternal(
                     using BlurRegionList = ftl::SmallVector<BlurRegion, 4>;
                     ftl::SmallMap<uint32_t, BlurRegionList, 2> passes[2];
                     for (const BlurRegion& region : layer.blurRegions) {
-                        // Clear glass is a tile, drawn over the panels like material 0.
-                        const bool isPanel = region.material >= 5 &&
-                                region.material != BlurFilter::kShadeCardMaterial &&
-                                !BlurFilter::isClearMaterial(region.material);
+                        // All other glass is on top of these, also a heads-up that was there before
+                        // the panel of the shade came in.
+                        const bool isPanel =
+                                region.isShadeBackdrop() || region.material == BlurRegion::kDock;
                         if (region.blurRadius > 0 && !region.isShadeBackdropMarker()) {
                             const auto& [entry, _] =
                                     passes[isPanel ? 0 : 1].try_emplace(region.blurRadius,
