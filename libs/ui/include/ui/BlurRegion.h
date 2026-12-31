@@ -57,6 +57,9 @@ struct BlurRegion {
     // The glass that the ColorOS bouncer draws behind itself.
     static constexpr int32_t kBouncer = 12;
 
+    // The dock of the launcher, below the glass on it.
+    static constexpr int32_t kDock = 11;
+
     // Glass that the ColorOS shade draws behind itself over its whole window.
     bool isShadeBackdrop() const {
         return material == kPanelDark || material == kPanelLight || material == kBouncer;
@@ -66,12 +69,13 @@ struct BlurRegion {
     // tells that the shade draws its own glass, so it is neither blurred nor drawn.
     bool isShadeBackdropMarker() const { return isShadeBackdrop() && alpha < 1.5f / 255.0f; }
 
-    bool isPanel() const {
-        return (material == kPanelDark || material == kPanelLight) && alpha >= 1.5f / 255.0f;
-    }
+    // Such glass while it is there.
+    bool isPanel() const { return isShadeBackdrop() && !isShadeBackdropMarker(); }
 
-    // Glass on a panel: tiles in either theme, and cards in the dark one.
-    bool isOnPanel() const { return material == 1 || material == 3 || material == 17; }
+    // Glass on a panel or on the dimmed shade: tiles in either theme, and cards in the dark one.
+    bool isOnPanel() const {
+        return material == 1 || material == 3 || material == 14 || material == 17;
+    }
 
     // Content relies on the tone of this glass, so it is a flat fill where blur is off.
     bool isToned() const { return isFace() || isPanel() || isOnPanel(); }
