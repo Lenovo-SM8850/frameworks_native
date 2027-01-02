@@ -4530,6 +4530,7 @@ TEST_F(OutputComposeSurfacesTest_SetsExpensiveRendering, IfExepensiveOutputDatas
     EXPECT_CALL(mRenderEngine, supportsProtectedContextRecovery()).WillOnce(Return(false));
 
     LayerFE::LayerSettings layerSettings;
+    layerSettings.sourceDataspace = ui::Dataspace::V0_SRGB;
     EXPECT_CALL(mOutput, generateClientCompositionRequests(_, kExpensiveOutputDataspace, _))
             .WillOnce(Return(std::vector<LayerFE::LayerSettings>{layerSettings}));
 
